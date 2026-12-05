@@ -1,34 +1,37 @@
 cmake_minimum_required(VERSION 3.16)
 project(tomahawk LANGUAGES CXX)
 
-option(SMALL_NET "Build with the direct-output small NNUE network" OFF)
-set(NNUE_FILE "" CACHE FILEPATH "NNUE weights to bundle with the engine")
-
 # -------------------
 # Version
 # -------------------
 # Usage:
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVERSION=1.2.3
-#     -DSMALL_NET=ON -DNNUE_FILE=nnue/weights/output_buckets_25wdl_1000.bin
+#     -DSMALL_NET=ON -DEVALFILE=nnue/weights/output_buckets_25wdl_1000.bin
 #   cmake --build build
 #
 if (NOT DEFINED VERSION)
     set(VERSION dev)
 endif()
 
-if (NOT NNUE_FILE)
+# EVALFILE
+option(SMALL_NET "Build with the direct-output small NNUE network" OFF)
+set(EVALFILE "" CACHE FILEPATH "NNUE weights to embed in the engine")
+
+if (NOT EVALFILE)
     if (SMALL_NET)
-        set(NNUE_FILE "${CMAKE_SOURCE_DIR}/nnue/weights/output_buckets_25wdl_1000.bin")
+        set(EVALFILE "${CMAKE_SOURCE_DIR}/nnue/weights/output_buckets_25wdl_1000.bin")
     else()
-        set(NNUE_FILE "${CMAKE_SOURCE_DIR}/nnue/weights/bignet_farseer_0wdl_lr001_00001_800batches.bin")
+        set(EVALFILE "${CMAKE_SOURCE_DIR}/nnue/weights/bignet_farseer_0wdl_lr001_00001_800batches.bin")
     endif()
 endif()
-get_filename_component(NNUE_FILE "${NNUE_FILE}" REALPATH BASE_DIR "${CMAKE_SOURCE_DIR}")
-if (NOT EXISTS "${NNUE_FILE}")
-    message(FATAL_ERROR "NNUE_FILE does not exist: ${NNUE_FILE}")
-endif()
-set(NNUE_FILE_EFFECTIVE "${NNUE_FILE}" CACHE INTERNAL "Resolved NNUE file used by this build" FORCE)
+get_filename_component(EVALFILE "${EVALFILE}" REALPATH BASE_DIR "${CMAKE_SOURCE_DIR}")
 
+if (NOT EXISTS "${EVALFILE}")
+    message(FATAL_ERROR "EVALFILE does not exist: ${EVALFILE}")
+endif()
+set(EVALFILE_EFFECTIVE "${EVALFILE}" CACHE INTERNAL "Resolved NNUE file used by this build" FORCE)
+
+# engine info
 add_compile_definitions(ENGINE_ID="${VERSION}")
 add_compile_definitions(PROJECT_ROOT="${CMAKE_SOURCE_DIR}")
 
@@ -51,18 +54,25 @@ set(NNUE_DIR ${CMAKE_SOURCE_DIR}/nnue)
 set(ENGINES_DIR ${CMAKE_SOURCE_DIR}/engines)
 set(DEV_ENGINES_DIR ${ENGINES_DIR}/dev)
 set(PROD_ENGINES_DIR ${ENGINES_DIR}/prod)
+set(STATS_ENGINES_DIR ${ENGINES_DIR}/stats)
+set(TIMING_ENGINES_DIR ${ENGINE_DIR}/timing)
 
-if ((CMAKE_BUILD_TYPE STREQUAL "Release") OR (CMAKE_BUILD_TYPE STREQUAL "Prod") OR (CMAKE_BUILD_TYPE STREQUAL "PROD") OR (CMAKE_BUILD_TYPE STREQUAL "RELEASE"))
+if (NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE PROD CACHE STRING "" FORCE)
+endif()
+
+if (CMAKE_BUILD_TYPE STREQUAL "PROD")
     set(ENGINE_OUTPUT_DIR ${PROD_ENGINES_DIR})
+elseif (CMAKE_BUILD_TYPE STREQUAL "STATS")
+    set(ENGINE_OUTPUT_DIR ${STATS_ENGINES_DIR})
+elseif (CMAKE_BUILD_TYPE STREQUAL "TIMING")
+    set(ENGINE_OUTPUT_DIR ${TIMING_ENGINES_DIR})
 else()
     set(ENGINE_OUTPUT_DIR ${DEV_ENGINES_DIR})
 endif()
-if (VERSION AND NOT VERSION STREQUAL "dev" AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(ENGINE_OUTPUT_NAME ${VERSION})
-else()
-    set(ENGINE_OUTPUT_NAME tomahawk)
-endif()
-file(TO_CMAKE_PATH "${ENGINE_OUTPUT_DIR}/nnue/${ENGINE_OUTPUT_NAME}.nnue.bin" NNUE_BUNDLE_PATH)
+
+set(ENGINE_OUTPUT_NAME ${VERSION})
+file(TO_CMAKE_PATH "${ENGINE_OUTPUT_DIR}/nnue/${ENGINE_OUTPUT_NAME}.bin" NNUE_BUNDLE_PATH)
 
 # -------------------
 # Source files
@@ -77,6 +87,7 @@ set(SOURCES
     ${SRC_DIR}/magics.cpp
     ${SRC_DIR}/movegen.cpp
     ${SRC_DIR}/nnue.cpp
+    ${SRC_DIR}/nnue_embed.cpp
     ${SRC_DIR}/precomp.cpp
     ${SRC_DIR}/searcher.cpp
     ${SRC_DIR}/threads.cpp
@@ -86,13 +97,16 @@ set(SOURCES
 
 add_executable(tomahawk ${SOURCES})
 
+# -D{VAR}={VAL}
 if (SMALL_NET)
     target_compile_definitions(tomahawk PRIVATE SMALL_NET)
 endif()
-target_compile_definitions(tomahawk PRIVATE "NNUE_WEIGHT_FILE=\"${NNUE_BUNDLE_PATH}\"")
+target_compile_definitions(tomahawk PRIVATE EVALFILE="${EVALFILE}")
+
+# side file outputs (e.g. nnue_file since part of binary now)
 add_custom_command(TARGET tomahawk POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${ENGINE_OUTPUT_DIR}/nnue"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NNUE_FILE}" "${NNUE_BUNDLE_PATH}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${EVALFILE}" "${NNUE_BUNDLE_PATH}"
     VERBATIM
 )
 
@@ -136,9 +150,9 @@ if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set(LTO_FLAG -flto=auto)
 endif()
 
-# type - Default to Release
+# type - Default to PROD
 if (NOT CMAKE_BUILD_TYPE)
-    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+    set(CMAKE_BUILD_TYPE PROD CACHE STRING "" FORCE)
 endif()
 
 # SIMD - These configurations need explicit x86 flags; Apple Silicon uses NEON.
@@ -214,7 +228,7 @@ elseif (CMAKE_BUILD_TYPE STREQUAL "TIMING")
     )
     target_compile_definitions(tomahawk PRIVATE TIMING)
 
-# RELEASE
+# PROD
 else()
     target_compile_options(tomahawk PRIVATE
         -O3
