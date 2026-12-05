@@ -139,6 +139,101 @@ inline void refresh_simd(int16_t* dst, const int16_t* bias, const int16_t (*W)[L
     }
 }
 
+// ----------- sum accumulation -------------
+
+// horizontal sum int32
+// performs weight multplication for !! output layer !!
+inline int32_t hsum_epi32(vec256_t v) {
+    vec128_t lo = vec_cast_256_128<vec256_t, vec128_t>(v);
+    vec128_t hi = vec_extract_256_128<1>(v);
+    lo = vec_add32<vec128_t>(lo, hi);
+
+    vec128_t shuf = vec_shuffle32<_MM_SHUFFLE(1, 0, 3, 2)>(lo);
+    lo = vec_add32<vec128_t>(lo, shuf);
+
+    shuf = vec_shuffle32<_MM_SHUFFLE(0, 1, 0, 1)>(lo);
+    lo = vec_add32<vec128_t>(lo, shuf);
+    return vec_convert_si128_32<vec128_t, int32_t>(lo);
+}
+
+// horizontal sum of 4x int64
+inline int64_t hsum_epi64(vec256_t v) {
+    vec128_t lo = vec_cast_256_128<vec256_t, vec128_t>(v);
+    vec128_t hi = vec_extract_256_128<1>(v);
+    vec128_t sum128 = vec_add64<vec128_t>(lo, hi);
+    vec128_t hi64   = vec_unpackhi64<vec128_t>(sum128, sum128);
+    vec128_t sum64  = vec_add64(sum128, hi64);
+    return vec_convert_si128_64<vec128_t, int64_t>(sum64);
+}
+
+
+// ---------- FORWARD PASS -----------
+
+#ifdef SMALL_NET
+// Fused SCReLU and int16 output weights for the historical v2 export.
+inline int64_t dot_screlu_i16(const int16_t* values, const int16_t* weights, int16_t qa) {
+    auto even = zeros256;
+    auto odd = zeros256;
+    const auto cap = vec_set_32<vec256_t>(qa);
+    for (int i = 0; i < L1_SIZE; i += 8) {
+        auto x = vec_convert_16_32<vec128_t, vec256_t>(vec_load<int16_t, vec128_t>(values + i));
+        x = vec_clamp32(x, zeros256, cap);
+        x = vec_mullo32(x, x);
+        const auto w = vec_convert_16_32<vec128_t, vec256_t>(vec_load<int16_t, vec128_t>(weights + i));
+        even = vec_add64(even, vec_mul32(x, w));
+        odd = vec_add64(odd, vec_mul32(vec_shift_right64(x, 32), vec_shift_right64(w, 32)));
+    }
+    return hsum_epi64(vec_add64(even, odd));
+}
+
+// Fused SCReLU and int8 output weights. Widen activations before squaring
+// (255^2 exceeds signed int16), then accumulate products in 64 bits.
+// Inputs use the current accumulator width; arrays must have L1_SIZE entries.
+#if defined(__AVX2__)
+template<typename Weight>
+inline int64_t dot_screlu_fused_avx2(
+    const int16_t* values,
+    const Weight* weights
+) {
+    static_assert(L1_SIZE % 8 == 0);
+    static_assert(sizeof(Weight) == 1 || sizeof(Weight) == 2);
+
+    const vec256_t zero = zeros256;
+    const vec256_t qa   = vec_set_32<vec256_t>(QA);
+
+    vec256_t even = zero;
+    vec256_t odd  = zero;
+
+    for (int i = 0; i < L1_SIZE; i += 8) {
+        const vec128_t x16 = vec_load<int16_t, vec128_t>(values + i);
+
+        vec256_t x = vec_convert_16_32<vec128_t, vec256_t>(x16);
+        x = vec_clamp32<vec256_t>(x, zero, qa);
+        x = vec_mullo32<vec256_t>(x, x);
+
+        vec256_t w;
+
+        if constexpr (sizeof(Weight) == 1) {
+            const vec128_t w8 = vec_load<int8_t, vec128_t>(weights + i);
+            w = vec_convert_8_32<vec128_t, vec256_t>(w8);
+        } else {
+            const vec128_t w16 = vec_load<int16_t, vec128_t>(weights + i);
+            w = vec_convert_16_32<vec128_t, vec256_t>(w16);
+        }
+
+        even = vec_add64<vec256_t>(even, vec_mul32<vec256_t>(x, w));
+        odd = vec_add64<vec256_t>(odd, vec_mul32<vec256_t>(
+                                vec_hi_half<vec256_t>(x),
+                                vec_hi_half<vec256_t>(w)
+                            ));
+    }
+
+    return hsum_epi64(vec_add64<vec256_t>(even, odd));
+}
+#endif
+
+
+#else // big net
 // ---------- feature transformer -----------
 
 // Preserve the pairwise products in int16 for the first dense layer.
@@ -205,70 +300,7 @@ inline void pairwise_mul_simd(
     }
 }
 
-// ----------- sum accumulation -------------
 
-// horizontal sum int32
-// performs weight multplication for !! output layer !!
-inline int32_t hsum_epi32(vec256_t v) {
-    vec128_t lo = vec_cast_256_128<vec256_t, vec128_t>(v);
-    vec128_t hi = vec_extract_256_128<1>(v);
-    lo = vec_add32<vec128_t>(lo, hi);
-
-    vec128_t shuf = vec_shuffle32<_MM_SHUFFLE(1, 0, 3, 2)>(lo);
-    lo = vec_add32<vec128_t>(lo, shuf);
-
-    shuf = vec_shuffle32<_MM_SHUFFLE(0, 1, 0, 1)>(lo);
-    lo = vec_add32<vec128_t>(lo, shuf);
-    return vec_convert_si128_32<vec128_t, int32_t>(lo);
-}
-
-// horizontal sum of 4x int64
-inline int64_t hsum_epi64(vec256_t v) {
-    vec128_t lo = vec_cast_256_128<vec256_t, vec128_t>(v);
-    vec128_t hi = vec_extract_256_128<1>(v);
-    vec128_t sum128 = vec_add64<vec128_t>(lo, hi);
-    vec128_t hi64   = vec_unpackhi64<vec128_t>(sum128, sum128);
-    vec128_t sum64  = vec_add64(sum128, hi64);
-    return vec_convert_si128_64<vec128_t, int64_t>(sum64);
-}
-
-#ifdef SMALL_NET
-// Fused SCReLU and int16 output weights for the historical v2 export.
-inline int64_t dot_screlu_i16(const int16_t* values, const int16_t* weights, int16_t qa) {
-    auto even = zeros256;
-    auto odd = zeros256;
-    const auto cap = vec_set_32<vec256_t>(qa);
-    for (int i = 0; i < hl_size; i += 8) {
-        auto x = vec_convert_16_32<vec128_t, vec256_t>(vec_load<int16_t, vec128_t>(values + i));
-        x = vec_clamp32(x, zeros256, cap);
-        x = vec_mullo32(x, x);
-        const auto w = vec_convert_16_32<vec128_t, vec256_t>(vec_load<int16_t, vec128_t>(weights + i));
-        even = vec_add64(even, vec_mul32(x, w));
-        odd = vec_add64(odd, vec_mul32(vec_shift_right64(x, 32), vec_shift_right64(w, 32)));
-    }
-    return hsum_epi64(vec_add64(even, odd));
-}
-
-// Fused SCReLU and int8 output weights. Widen activations before squaring
-// (255^2 exceeds signed int16), then accumulate products in 64 bits.
-// Inputs use the current accumulator width; arrays must have L1_SIZE entries.
-inline int64_t dot_screlu_i8(const int16_t* values, const int8_t* weights, int16_t qa) {
-    auto even = zeros256;
-    auto odd = zeros256;
-    const auto cap = vec_set_32<vec256_t>(qa);
-    for (int i = 0; i < hl_size; i += 8) {
-        auto x = vec_convert_16_32<vec128_t, vec256_t>(vec_load<int16_t, vec128_t>(values + i));
-        // screlu
-        x = vec_clamp32(x, zeros256, cap);
-        x = vec_mullo32(x, x);
-        // dot
-        const auto w = vec_convert_8_32<vec128_t, vec256_t>(vec_load<int8_t, vec128_t>(weights + i));
-        even = vec_add64(even, vec_mul32(x, w));
-        odd = vec_add64(odd, vec_mul32(vec_shift_right64(x, 32), vec_shift_right64(w, 32)));
-    }
-    return hsum_epi64(vec_add64(even, odd));
-}
-#endif
 
 // -------------- weight transforms -------------
 
@@ -352,6 +384,8 @@ inline int64_t dot_i32_i8_widen(const int32_t* a, const int8_t* w, int size) {
     return hsum_epi64(acc_lo) + hsum_epi64(acc_hi);
 }
 
+#endif // FOWARD PASS SMALL/BIG NET
+
 // ----------- activations -------------
 
 inline void activate_crelu(const int16_t* in, int16_t* out, int size, int16_t clamp_bound) {
@@ -411,6 +445,7 @@ inline void activate_screlu64(const int32_t* in, int64_t* out, int size, int32_t
 // Integer-exact replacements for the dense layers above: they produce the same
 // sums, only with fewer instructions. Other targets use the generic kernels.
 #if defined(__AVX2__)
+#ifndef SMALL_NET // small_net doesnt need  transforms
 
 // first dense layer: CReLU of both accumulators, pairwise multiply, and the 1024 -> 16 affine product
 // after CReLU most pairwise products are zero, so the products are grouped in in16 pairs
@@ -548,6 +583,8 @@ inline int64_t l3_screlu_avx2(const int32_t* x, const int32_t* w, int32_t cap) {
     // affine (output)
     return hsum_epi64(acc);
 }
+
+#endif // ndef smallnet
 
 #endif // avx2
 

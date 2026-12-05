@@ -45,8 +45,7 @@ constexpr int STATS_PVS_RESEARCH_TYPES = 3; // [lmr w/ full depth, full, root fu
 //  3. tree ply breakdown
 //      nodes, ttHits, etc. on tree ply (depth in search tree)
 //      multiple counts lower plies as it_deep will lead to searching ply < it_deep multiple times
-//      Qnodes are assigned to the search_depth ply 
-//          (e.g. if Qsearch is triggered at ply=6, all Q-stats are assigned to ply=6 even though Qsearch technically increases ply)
+//      Qnodes are assigned to their root-relative ply, including quiescence extensions.
 struct SearchStats {
     //  results / env
     int game_ply = 1;
@@ -673,7 +672,7 @@ inline void dumpSearchStats()
  
     const auto fh = fhStats(g_stats.fail_high_index, g_stats.fail_highs);
     const size_t n   = g_stats.max_depth + 1;   // iterative-deepening rows
-    const size_t q_n = g_stats.max_qdepth + 1;  // tree-ply rows
+    const size_t q_n = g_stats.max_seldepth + 1;  // tree-ply rows
     #endif
  
     constexpr int W = 160; // total box width

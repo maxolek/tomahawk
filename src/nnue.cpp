@@ -38,70 +38,166 @@ static void decode_bullet_affine(const uint8_t* p, T* out) {
 // Load quantised.bin
 // ============================================================
 
-bool NNUE::load(const fs::path& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        std::cerr << "NNUE: failed to open " << path << "\n";
+#ifdef SMALL_NET
+bool NNUE::load(const uint8_t* data, size_t size) {
+
+    constexpr size_t small_head_weights_size_i8 =
+        NUM_OUTPUT_BUCKETS * 2 * L1_SIZE * sizeof(int8_t);
+
+    constexpr size_t small_head_weights_size_i16 =
+        NUM_OUTPUT_BUCKETS * 2 * L1_SIZE * sizeof(int16_t);
+
+    constexpr size_t small_head_bias_size_i8 =
+        NUM_OUTPUT_BUCKETS * sizeof(int32_t);
+
+    constexpr size_t small_head_bias_size_i16 =
+        NUM_OUTPUT_BUCKETS * sizeof(int16_t);
+
+    constexpr size_t tensor_base_size =
+        sizeof(l0w) +
+        sizeof(l0b);
+
+    constexpr size_t expected_i8 =
+        tensor_base_size +
+        small_head_weights_size_i8 +
+        small_head_bias_size_i8;
+
+    constexpr size_t expected_i16 =
+        tensor_base_size +
+        small_head_weights_size_i16 +
+        small_head_bias_size_i16;
+
+    if (data == nullptr) {
+        std::cerr << "NNUE: embedded network pointer is null\n";
         return false;
     }
 
-    constexpr std::streamoff expected =
-        (std::streamoff)sizeof(l0w) +
-        (std::streamoff)sizeof(l0b) +
-        (std::streamoff)sizeof(l1w) +
-        (std::streamoff)sizeof(l1b) +
-        (std::streamoff)sizeof(l2w) + 
-        (std::streamoff)sizeof(l2b) + 
-        (std::streamoff)sizeof(l3w) + 
-        (std::streamoff)sizeof(l3b);
+    const bool legacy_i16 =
+        size >= expected_i16 &&
+        size < expected_i16 + 64;
 
-    f.seekg(0, std::ios::end);
-    const std::streamoff file_size = f.tellg();
-    f.seekg(0, std::ios::beg);
+    const bool current_i8 =
+        size >= expected_i8 &&
+        size < expected_i8 + 64;
 
-    if (file_size < expected) {
-        std::cerr << "NNUE: file too small: "
-                  << file_size << " bytes, expected at least "
-                  << expected << "\n";
+    if (!legacy_i16 && !current_i8) {
+        std::cerr << "NNUE: embedded network size invalid: "
+                  << size
+                  << " bytes, expected "
+                  << expected_i8
+                  << " (int8 head) or "
+                  << expected_i16
+                  << " (legacy int16 head), each padded to 64 bytes\n";
         return false;
     }
 
-    // Read the tensor block.
-    std::vector<uint8_t> data(static_cast<size_t>(expected));
-
-    f.read(
-        reinterpret_cast<char*>(data.data()),
-        expected
-    );
-
-    if (!f) {
-        std::cerr << "NNUE: failed to read network data\n";
-        return false;
-    }
-
-    const uint8_t* p = data.data();
+    const uint8_t* p = data;
 
     // L0 (input-major column reader)
     decode_bullet_l0w(p, l0w);
     p += sizeof(l0w);
+
     std::memcpy(l0b, p, sizeof(l0b));
     p += sizeof(l0b);
 
-    // L1  (in = L1_SIZE, out = L2_SIZE * NUM_OUTPUT_BUCKETS)
-    decode_bullet_affine<int8_t, L2_SIZE * NUM_OUTPUT_BUCKETS, L1_SIZE>(p, &l1w[0][0]);
+    // Output head
+    if (legacy_i16) {
+        std::memcpy(l1w_i16, p, sizeof(l1w_i16));
+
+        small_head_format = SmallHeadFormat::I16_HEAD;
+
+        p += small_head_weights_size_i16;
+    }
+    else {
+        decode_bullet_affine<
+            int8_t,
+            NUM_OUTPUT_BUCKETS,
+            2 * L1_SIZE
+        >(p, &l1w[0][0]);
+
+        small_head_format = SmallHeadFormat::I8_HEAD;
+
+        p += small_head_weights_size_i8;
+    }
+
+    // Biases
+    if (legacy_i16) {
+        int16_t biases[NUM_OUTPUT_BUCKETS];
+
+        std::memcpy(biases, p, sizeof(biases));
+
+        for (int bucket = 0; bucket < NUM_OUTPUT_BUCKETS; ++bucket)
+            l1b[bucket] = biases[bucket];
+    }
+    else {
+        std::memcpy(l1b, p, sizeof(l1b));
+    }
+
+    return true;
+}
+
+#else 
+// big net
+bool NNUE::load(const uint8_t* data, size_t size) {
+    constexpr size_t expected =
+        sizeof(l0w) +
+        sizeof(l0b) +
+        sizeof(l1w) +
+        sizeof(l1b) +
+        sizeof(l2w) +
+        sizeof(l2b) +
+        sizeof(l3w) +
+        sizeof(l3b);
+
+    if (data == nullptr || size < expected) {
+        std::cerr << "NNUE: embedded network too small: "
+                  << size << " bytes, expected at least "
+                  << expected << "\n";
+        return false;
+    }
+
+    const uint8_t* p = data;
+
+    // L0 (input-major column reader)
+    decode_bullet_l0w(p, l0w);
+    p += sizeof(l0w);
+
+    std::memcpy(l0b, p, sizeof(l0b));
+    p += sizeof(l0b);
+
+    // L1 (in = L1_SIZE, out = L2_SIZE * NUM_OUTPUT_BUCKETS)
+    decode_bullet_affine<
+        int8_t,
+        L2_SIZE * NUM_OUTPUT_BUCKETS,
+        L1_SIZE
+    >(p, &l1w[0][0]);
+
     p += sizeof(l1w);
-    std::memcpy(&l1b, p, sizeof(l1b));   // bias is 1-D, memcpy is fine
+
+    std::memcpy(&l1b, p, sizeof(l1b));
     p += sizeof(l1b);
 
-    // L2  (in = L2_SIZE, out = L3_SIZE * NUM_OUTPUT_BUCKETS)
-    decode_bullet_affine<int8_t, L3_SIZE * NUM_OUTPUT_BUCKETS, L2_SIZE>(p, &l2w[0][0]);
+    // L2 (in = L2_SIZE, out = L3_SIZE * NUM_OUTPUT_BUCKETS)
+    decode_bullet_affine<
+        int8_t,
+        L3_SIZE * NUM_OUTPUT_BUCKETS,
+        L2_SIZE
+    >(p, &l2w[0][0]);
+
     p += sizeof(l2w);
+
     std::memcpy(&l2b, p, sizeof(l2b));
     p += sizeof(l2b);
 
-    // L3  (in = L3_SIZE, out = NUM_OUTPUT_BUCKETS)
-    decode_bullet_affine<int8_t, NUM_OUTPUT_BUCKETS, L3_SIZE>(p, &l3w[0][0]);
+    // L3 (in = L3_SIZE, out = NUM_OUTPUT_BUCKETS)
+    decode_bullet_affine<
+        int8_t,
+        NUM_OUTPUT_BUCKETS,
+        L3_SIZE
+    >(p, &l3w[0][0]);
+
     p += sizeof(l3w);
+
     std::memcpy(l3b, p, sizeof(l3b));
 
     build_inference_layouts();
@@ -130,89 +226,7 @@ void NNUE::build_inference_layouts() {
     }
 }
 
-#ifdef SMALL_NET
-bool NNUE::loadSmall(const fs::path& path) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        std::cerr << "NNUE: failed to open " << path << "\n";
-        return false;
-    }
-
-    constexpr std::streamoff small_head_weights_size_i8 =
-        NUM_OUTPUT_BUCKETS * 2 * hl_size * static_cast<std::streamoff>(sizeof(int8_t));
-    constexpr std::streamoff small_head_weights_size_i16 =
-        NUM_OUTPUT_BUCKETS * 2 * hl_size * static_cast<std::streamoff>(sizeof(int16_t));
-    constexpr std::streamoff small_head_bias_size_i8 =
-        NUM_OUTPUT_BUCKETS * static_cast<std::streamoff>(sizeof(int32_t));
-    constexpr std::streamoff small_head_bias_size_i16 =
-        NUM_OUTPUT_BUCKETS * static_cast<std::streamoff>(sizeof(int16_t));
-    constexpr std::streamoff tensor_base_size =
-        (std::streamoff)sizeof(l0w) +
-        (std::streamoff)sizeof(l0b);
-    constexpr std::streamoff expected_i8 =
-        tensor_base_size + small_head_weights_size_i8 + small_head_bias_size_i8;
-    constexpr std::streamoff expected_i16 =
-        tensor_base_size + small_head_weights_size_i16 + small_head_bias_size_i16;
-
-    f.seekg(0, std::ios::end);
-    const std::streamoff file_size = f.tellg();
-    f.seekg(0, std::ios::beg);
-
-    const bool legacy_i16 = file_size >= expected_i16 && file_size < expected_i16 + 64;
-    const bool current_i8 = file_size >= expected_i8 && file_size < expected_i8 + 64;
-    if (!legacy_i16 && !current_i8) {
-        std::cerr << "NNUE: file too small: "
-                  << file_size << " bytes, expected at least "
-                  << expected_i8 << " (int8 head) or " << expected_i16
-                  << " (legacy int16 head), each padded to 64 bytes\n";
-        return false;
-    }
-
-    // Read the tensor block.
-    const std::streamoff tensor_size = legacy_i16 ? expected_i16 : expected_i8;
-    std::vector<uint8_t> data(static_cast<size_t>(tensor_size));
-
-    f.read(
-        reinterpret_cast<char*>(data.data()),
-        tensor_size
-    );
-
-    if (!f) {
-        std::cerr << "NNUE: failed to read network data\n";
-        return false;
-    }
-
-    const uint8_t* p = data.data();
-
-    // L0 (input-major column reader)
-    decode_bullet_l0w(p, l0w);
-    p += sizeof(l0w);
-    std::memcpy(l0b, p, sizeof(l0b));
-    p += sizeof(l0b);
-
-    if (legacy_i16) {
-        std::memcpy(l1w_small_i16, p, sizeof(l1w_small_i16));
-        small_head_format = SmallHeadFormat::I16_HEAD;
-        p += small_head_weights_size_i16;
-    } else {
-        decode_bullet_affine<int8_t, NUM_OUTPUT_BUCKETS, 2 * hl_size>(
-            p, &l1w_small[0][0]);
-        small_head_format = SmallHeadFormat::I8_HEAD;
-        p += small_head_weights_size_i8;
-    }
-    if (legacy_i16) {
-        int16_t biases[NUM_OUTPUT_BUCKETS];
-        std::memcpy(biases, p, sizeof(biases));
-        for (int bucket = 0; bucket < NUM_OUTPUT_BUCKETS; ++bucket)
-            l1b_small[bucket] = biases[bucket];
-    } else {
-        std::memcpy(l1b_small, p, sizeof(l1b_small));
-    }
-
-    return true;
-}
-#endif
-
+#endif // SMALL_NET LOADING
 
 // ============================================================
 // Build accumulators fully from board (STM/NTM)
@@ -354,6 +368,63 @@ void NNUE::push_king_move(AccumulatorStack& stack, const Board& after, const Mov
 // Evaluation
 // ============================================================
 
+// Direct output head over both accumulator perspectives. Division order
+// matches the quantized SCReLU training formula (including negative truncation).
+#ifdef SMALL_NET
+int NNUE::eval_screlu(const AccumulatorStack& stack, bool is_white_move, U64 occ) const {
+    const auto* us = is_white_move ? stack.white().vals : stack.black().vals;
+    const auto* them = is_white_move ? stack.black().vals : stack.white().vals;
+    const int bucket = output_bucket(occ);
+    int64_t sum = 0;
+
+    if (small_head_format == SmallHeadFormat::I16_HEAD) {
+        for (int i = 0; i < L1_SIZE; ++i) {
+            sum += screlu<int64_t>(us[i], QA) * l1w_i16[bucket][i];
+            sum += screlu<int64_t>(them[i], QA) * l1w_i16[bucket][L1_SIZE + i];
+        }
+    } else {
+        for (int i = 0; i < L1_SIZE; ++i) {
+            sum += screlu<int64_t>(us[i], QA) * l1w[bucket][i];
+            sum += screlu<int64_t>(them[i], QA) * l1w[bucket][L1_SIZE + i];
+        }
+    }
+
+    sum /= (int64_t)(QA);
+    sum += (int64_t)l1b[bucket];
+    sum *= SCALE;
+    sum /= int64_t(QA * QB);
+    return (int)sum;
+}
+
+int NNUE::eval_screlu_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) const {
+    const auto* us = is_white_move ? stack.white().vals : stack.black().vals;
+    const auto* them = is_white_move ? stack.black().vals : stack.white().vals;
+    const int bucket = output_bucket(occ);
+
+    /*
+    const int64_t sum = small_head_format == SmallHeadFormat::I16_HEAD
+        ? dot_screlu_i16(us, l1w_i16[bucket], QA)
+            + dot_screlu_i16(them, l1w_i16[bucket] + L1_SIZE, QA)
+        : dot_screlu_i8(us, l1w[bucket], QA)
+            + dot_screlu_i8(them, l1w[bucket] + L1_SIZE, QA);
+    */
+
+    const int64_t sum = small_head_format == SmallHeadFormat::I16_HEAD
+        ? dot_screlu_fused_avx2(us, l1w_i16[bucket])
+            + dot_screlu_fused_avx2(them, l1w_i16[bucket] + L1_SIZE)
+        : dot_screlu_fused_avx2(us, l1w[bucket])
+            + dot_screlu_fused_avx2(them, l1w[bucket] + L1_SIZE);
+    
+    // equivalent to the explicit ordering above
+    return static_cast<int>(
+        (sum / QA + l1b[bucket]) * SCALE 
+        / (int64_t(QA * QB))
+    );
+}
+
+
+#else // bignet
+
 int NNUE::evaluate(const AccumulatorStack& stack, bool is_white_move, U64 occ) const {
     #if defined(DEV) || defined(TIMING)
         ScopedTimer timer(T_NNUE);
@@ -464,7 +535,7 @@ int NNUE::eval_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) 
     alignas(32) int32_t l2_act[L2_SIZE];
     alignas(32) int32_t l3_in[L3_SIZE];
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) // bignet avx2 only
 
     // ===== L1: accumulator -. hidden 1 (CReLU, pairwise multiply, sparse affine) =====
     alignas(32) int32_t l1_sums[L2_SIZE];
@@ -562,52 +633,7 @@ int NNUE::full_eval(const Board& b) {
     );
 }
 
-// Direct output head over both accumulator perspectives. Division order
-// matches the quantized SCReLU training formula (including negative truncation).
-#ifdef SMALL_NET
-int NNUE::eval_screlu(const AccumulatorStack& stack, bool is_white_move, U64 occ) const {
-    const auto* us = is_white_move ? stack.white().vals : stack.black().vals;
-    const auto* them = is_white_move ? stack.black().vals : stack.white().vals;
-    const int bucket = output_bucket(occ);
-    int64_t sum = 0;
-
-    if (small_head_format == SmallHeadFormat::I16_HEAD) {
-        for (int i = 0; i < hl_size; ++i) {
-            sum += screlu<int64_t>(us[i], qa_small) * l1w_small_i16[bucket][i];
-            sum += screlu<int64_t>(them[i], qa_small) * l1w_small_i16[bucket][hl_size + i];
-        }
-    } else {
-        for (int i = 0; i < hl_size; ++i) {
-            sum += screlu<int64_t>(us[i], qa_small) * l1w_small[bucket][i];
-            sum += screlu<int64_t>(them[i], qa_small) * l1w_small[bucket][hl_size + i];
-        }
-    }
-
-    sum /= (int64_t)(qa_small);
-    sum += (int64_t)l1b_small[bucket];
-    sum *= SCALE;
-    sum /= int64_t(qa_small * QB);
-    return (int)sum;
-}
-
-int NNUE::eval_screlu_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) const {
-    const auto* us = is_white_move ? stack.white().vals : stack.black().vals;
-    const auto* them = is_white_move ? stack.black().vals : stack.white().vals;
-    const int bucket = output_bucket(occ);
-
-    const int64_t sum = small_head_format == SmallHeadFormat::I16_HEAD
-        ? dot_screlu_i16(us, l1w_small_i16[bucket], qa_small)
-            + dot_screlu_i16(them, l1w_small_i16[bucket] + hl_size, qa_small)
-        : dot_screlu_i8(us, l1w_small[bucket], qa_small)
-            + dot_screlu_i8(them, l1w_small[bucket] + hl_size, qa_small);
-    
-    // equivalent to the explicit ordering above
-    return static_cast<int>(
-        (sum / qa_small + l1b_small[bucket]) * SCALE 
-        / (int64_t(qa_small * QB))
-    );
-}
-#endif
+#endif // smallnet/bignet forward pass
 
 // ============================================================
 // Incremental updates (STM/NTM)

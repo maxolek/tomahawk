@@ -80,7 +80,6 @@ struct EngineOptions {
     bool UCI_SHOW_WDL     = false;
     std::string CPU_AFFINITY = "auto"; // CPUs of search threads: auto, none, or a list (affinity.h)
 
-    fs::path nnue_weight_path = NNUE_WEIGHT_FILE;
     fs::path opening_book_path = fs::path(PROJECT_ROOT) / "bin/Titans.bin";
     fs::path syzygy_path       = fs::path(PROJECT_ROOT);
 };

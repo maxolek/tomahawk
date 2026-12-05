@@ -23,11 +23,7 @@ Engine::Engine() : tt(engine_options.HASH_SIZE_MB) {
     movegen = std::make_unique<MoveGenerator>(search_board);
     tt.clear();
 
-#ifdef SMALL_NET
-    nnue.loadSmall(engine_options.nnue_weight_path);
-#else
-    nnue.load(engine_options.nnue_weight_path);
-#endif
+    nnue.load(g_nnue_data, g_nnue_size);
     searcher = std::make_unique<Searcher>(search_board, *movegen, nnue, nnue.acc_state, tt);
 
     book.load(engine_options.opening_book_path);
@@ -656,7 +652,7 @@ bool Engine::checkGameEnd() {
     g_game_end_time = std::chrono::steady_clock::now();
     g_gamelog.totalTimeSeconds = std::chrono::duration<double>(g_game_end_time - g_game_start_time).count();
     g_gamelog.moves = game_board.allGameMoves;
-    g_gamelog.finalEval = nnue.full_eval(game_board);
+    //g_gamelog.finalEval = nnue.full_eval(game_board);
     logGameLog();
     g_gamelog.finalized = true;
 
@@ -688,6 +684,6 @@ void Engine::trackGame() {
 }
 
 void Engine::finalizeGameLog() {
-    g_gamelog.finalEval = nnue.full_eval(game_board);
+    //g_gamelog.finalEval = nnue.full_eval(game_board);
     logGameLog();
 }

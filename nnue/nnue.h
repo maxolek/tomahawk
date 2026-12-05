@@ -39,21 +39,23 @@ public:
     Accumulator& acc_stm() { return acc_state.white(); };
     Accumulator& acc_ntm() { return acc_state.black(); };
 
-#ifdef SMALL_NET
-    // ----------- SMALL NET 1024x2 -----------
-    alignas(VEC_ALIGN) int8_t l1w_small[NUM_OUTPUT_BUCKETS][2*hl_size];
-    alignas(VEC_ALIGN) int16_t l1w_small_i16[NUM_OUTPUT_BUCKETS][2*hl_size];
-    alignas(VEC_ALIGN) int32_t l1b_small[NUM_OUTPUT_BUCKETS];
-    enum class SmallHeadFormat : uint8_t { I8_HEAD, I16_HEAD };
-    SmallHeadFormat small_head_format = SmallHeadFormat::I8_HEAD;
-#endif
-
-    // ----------- BIG NET 1024-16-32 ---------------
-  
-    // ========== L0: 768xINPUT_BUCKETS → 512 ==========
+    // ========== L0: 768xINPUT_BUCKETS → 1024 ==========
     // Stored column-major: W0[feature][hidden]
     alignas(VEC_ALIGN) int16_t l0w[INPUT_SIZE][L1_SIZE];
     alignas(VEC_ALIGN) int16_t l0b[L1_SIZE];
+
+#ifdef SMALL_NET
+    // ----------- SMALL NET 1024x2 -----------
+    
+    // ========== L1: 1024 → OUTPUT_BUCKETSx1 ==========
+    alignas(VEC_ALIGN) int8_t l1w[NUM_OUTPUT_BUCKETS][2*L1_SIZE];
+    alignas(VEC_ALIGN) int16_t l1w_i16[NUM_OUTPUT_BUCKETS][2*L1_SIZE];
+    alignas(VEC_ALIGN) int32_t l1b[NUM_OUTPUT_BUCKETS];
+    enum class SmallHeadFormat : uint8_t { I8_HEAD, I16_HEAD };
+    SmallHeadFormat small_head_format = SmallHeadFormat::I8_HEAD;
+#else
+
+    // ----------- BIG NET 1024-16-32 ---------------
 
     // ========== L1: 512 → 8x16 ==========
     // Dual-perspective: [stm_hidden, ntm_hidden]
@@ -77,17 +79,14 @@ public:
     // L3 widened to 32 bits: [bucket][input].
     alignas(64) int32_t l3w_i32[NUM_OUTPUT_BUCKETS][L3_SIZE];
     void build_inference_layouts();
+#endif
 
 
     // constructors 
-    NNUE() {};
-    NNUE(const fs::path& path) { load(path); };
+    NNUE() { load(g_nnue_data, g_nnue_size); };
 
     // Load quantised network
-    bool load(const fs::path& path);
-#ifdef SMALL_NET
-    bool loadSmall(const fs::path& path);
-#endif
+    bool load(const uint8_t* data, size_t size);
 
     // Compute final output from accumulators
     int evaluate(bool is_white_move, U64 occ) { return evaluate(acc_state, is_white_move, occ); }

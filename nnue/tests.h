@@ -81,7 +81,7 @@ void Engine::nnueSIMDTest() {
               << "\n";
 }
 
-#ifdef DEBUG
+#if defined(DEBUG) && !defined(SMALL_NET)
 
 // ============================================================
 // Debug helpers
