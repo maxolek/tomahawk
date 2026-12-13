@@ -302,6 +302,11 @@ void Board::MovePiece(int piece, int start_square, int target_square) {
     // b-p =0, w-p =1, b-n=2, w-n=3, etc..
     zobrist_hash ^= zobrist_table[move_color*6 + piece][start_square]; //[move_color*6 + piece][start_square];
     zobrist_hash ^= zobrist_table[move_color*6 + piece][target_square];
+    // pawn hash
+    //if (!piece) {
+    //    pawn_key ^= zobrist_table[move_color*6][start_square];
+    //    pawn_key ^= zobrist_table[move_color*6][target_square];
+    //}
 }
 
 void Board::CapturePiece(int piece, int target_square, bool is_enpassant, bool captured_is_moved_piece) {
@@ -310,10 +315,12 @@ void Board::CapturePiece(int piece, int target_square, bool is_enpassant, bool c
 
         pop_bit(pieceBitboards[piece], cap_sq);
         pop_bit(colorBitboards[1-move_color], cap_sq);
-        zobrist_hash ^= zobrist_table[(1-move_color)*6 + piece][int(cap_sq)];
+        zobrist_hash ^= zobrist_table[(1-move_color)*6 + piece][cap_sq];
+        //pawn_key ^= zobrist_table[(1-move_color)*6][cap_sq];
     } else if (captured_is_moved_piece) {
         pop_bit(colorBitboards[1-move_color], target_square);
         zobrist_hash ^= zobrist_table[(1-move_color)*6 + piece][target_square];
+        //if (!piece) pawn_key ^= zobrist_table[(1-move_color)*6][target_square];
     } else {
         pop_bit(pieceBitboards[piece], target_square);
         pop_bit(colorBitboards[1-move_color], target_square);

@@ -50,6 +50,7 @@ public:
     U64 zobrist_castling[4];         ///< Castling rights keys: KQkq
     U64 zobrist_castling_rights[16]; ///< XOR of zobrist_castling keys for each rights mask
     U64 zobrist_enpassant[8];        ///< En passant file keys: a-h
+    //U64 pawn_key;                   // for correction history
 
     // -- polyglot book --
     //U64 polyglot_hash;                ///< Current Zobrist hash

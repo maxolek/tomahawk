@@ -63,7 +63,45 @@ struct RootMoveScores {
 };
 
 constexpr int pieceValues[6] = {100, 300, 330, 500, 900, 10000}; 
+/*
+constexpr int CORRECTION_HISTORY_SIZE = 16384; // power of 2
+constexpr int CORRECTION_HISTORY_GRAIN = 256;
+constexpr int CORRECTION_HISTORY_LIMIT = CORRECTION_HISTORY_GRAIN * 32;
+constexpr int PAWN_HISTORY_SIZE = 512; // power of 2
 
+inline int pawn_structure(const Board& b) { return b.pawn_key & (PAWN_HISTORY_SIZE - 1); }
+inline int correction_pawn_structure(const Board& b) { return b.pawn_key & (CORRECTION_HISTORY_SIZE - 1); }
+
+// exponential moving average
+inline void update_correction_history(const Board& b, int static_eval, int search_eval,
+                              const int depth, const int16_t table[2][CORRECTION_HISTORY_SIZE]) {
+    int16_t& entry = table[b.move_color][correction_pawn_structure(b)];
+    const int scaled_diff = (search_eval - static_eval) * CORRECTION_HISTORY_GRAIN;
+    const int new_weight = std::min(depth*depth + 2*depth + 1, 128);
+
+    entry = (entry*(CORRECTION_HISTORY_LIMIT - new_weight) + scaled_diff*new_weight) / CORRECTION_HISTORY_LIMIT;
+    entry =  std::clamp(entry, -CORRECTION_HISTORY_LIMIT, CORRECTION_HISTORY_LIMIT);
+}
+inline int adjust_eval_with_correction_history(const Board& b, const int static_eval
+                                                const int16_t table[2][CORRECTION_HISTORY_SIZE]) {
+    const int16_t entry = table[b.move_color][correction_pawn_structure(b)];
+    return std::clamp(static_eval + entry / CORRECTION_HISTORY_GRAIN, -MATE_SCORE+1, MATE_SCORE-1);
+}
+
+// history gravity
+inline void update_correction_history(const Board& b, int static_eval, int search_eval,
+                                        const int depth, const int table[2][CORRECTION_HISTORY]) {
+    int16_t& entry = table[b.move_color][correction_pawn_structure(b)];
+    const int bonus = std::clamp((search_eval - static_eval) * depth/8,
+                                -CORRECTION_HISTORY_LIMIT/4, CORRECTION_HISTORY_LIMIT/4);
+    entry = static_cast<int16_t>(entry + bonus - entry*std::abs(bonus)/CORRECTION_HISTORY_LIMIT);                                  
+}
+inline int adjust_eval_with_correction_history(const Board& b, int static_eval, 
+                                            const int table[2][CORRECTION_HISTORY_SIZE]) {
+    int cv = table[b.move_color][correction_pawn_structure(b)];
+    return std::clamp(static_eval + 66*cv/512, -31743, 31743); // stockfish tuned values                                 
+}
+*/
 
 class Searcher {
 public:
@@ -97,6 +135,7 @@ public:
 
     Move killerMoves[MAX_DEPTH][2] = {};
     int historyHeuristic[12][64] = {};
+    //int16_t pawnCorrectionHistory[2][CORRECTION_HISTORY_SIZE] = {};
 
     std::vector<Move> best_line;
     std::vector<Move> best_quiescence_line;
