@@ -5,12 +5,12 @@ project(tomahawk LANGUAGES CXX)
 # Version
 # -------------------
 # Usage:
-#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVERSION=1.2.3
+#   cmake -S . -B build -DCMAKE_BUILD_TYPE=PROD -DVERSION=1.2.3
 #     -DSMALL_NET=ON -DEVALFILE=nnue/weights/output_buckets_25wdl_1000.bin
 #   cmake --build build
 #
 if (NOT DEFINED VERSION)
-    set(VERSION dev)
+    set(VERSION PROD)
 endif()
 
 # EVALFILE

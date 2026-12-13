@@ -71,6 +71,10 @@ inline Allocation alloc_large_pages(std::size_t requested_bytes) {
     if (!privilege_attempted) {
         privilege_enabled = enable_lock_memory_privilege();
         privilege_attempted = true;
+
+        std::cerr << "[Memory] Lock memory privilege: "
+                << (privilege_enabled ? "ENABLED" : "FAILED")
+                << std::endl;
     }
 
     if (privilege_enabled) {
@@ -83,12 +87,21 @@ inline Allocation alloc_large_pages(std::size_t requested_bytes) {
                 MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES,
                 PAGE_READWRITE
             );
+
             if (p != nullptr) {
                 result.ptr = p;
                 result.allocated_bytes = aligned_size;
                 result.page_mode = PageMode::Large;
                 return result;
             }
+
+            DWORD error = GetLastError();
+            std::cerr
+                << "[Memory] Large page allocation failed"
+                << " | Requested: " << requested_bytes / (1024 * 1024) << " MB"
+                << " | Aligned: " << aligned_size / (1024 * 1024) << " MB"
+                << " | Error: " << error
+                << std::endl;
         }
     }
 

@@ -8,6 +8,14 @@
 
 namespace Magics {
 
+inline constexpr const char* implementation() {
+#if defined(__BMI2__)
+    return "pext (BMI2)";
+#else
+    return "multiplicative";
+#endif
+}
+
 // ============================================================
 // PEXT (BMI2 Instructions)
 // ============================================================

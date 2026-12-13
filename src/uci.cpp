@@ -9,23 +9,32 @@ namespace fs = std::filesystem;
 
 std::string _no_stats_str = "\nPROD engine ... no stats tracking";
 
-// instruction-set features this binary was compiled for (reported by 'uci')
-// "avx2" means the AVX2 NNUE kernels are in use
+// Compile-time ISA features, reported by 'uci'. These are not runtime CPU checks.
 static std::string build_simd_features() {
     std::string features;
 
 #ifdef __AVX2__
-    features = "avx2 ";
+    features = "avx2";
 #elif defined(__ARM_NEON)
     features = "neon";
-#else
-    features = "none";
+#endif
+#if defined(__BMI__)
+    features += " bmi";
+#endif
+#if defined(__BMI2__)
+    features += " bmi2";
 #endif
 #if defined(__AVXVNNI__)
     features += " avxvnni";
 #endif
-#if defined(__BMIS2__)
-    features += " bmis2";
+#if defined(__AVXVNNIINT8__)
+    features += " avxvnniint8";
+#endif
+#if defined(__AVXVNNIINT16__)
+    features += " avxvnniint16";
+#endif
+#if defined(__AVX512VNNI__)
+    features += " avx512vnni";
 #endif
 
     return features;
@@ -61,7 +70,6 @@ void UCI::loop() {
 
         if (token == "quit") break;
     }
-
 }
 
 void UCI::handleCommand(const std::string& line) {
@@ -73,55 +81,52 @@ void UCI::handleCommand(const std::string& line) {
 
     // standard commands
     if (token == "uci") {
-            std::cout << "id name tomahawk\n";
-            std::cout << "id version " << ENGINE_ID << "\n";
-            std::cout << "id author max oleksa\n";
+        std::cout << "id name tomahawk\n";
+        std::cout << "id version " << ENGINE_ID << "\n";
+        std::cout << "id author max oleksa\n";
 
-            // engine binary
-            std::cout << "info string simd " << build_simd_features() << "\n";
-            std::cout << "info string cpu topology " << affinity::describe(affinity::topology()) << "\n";
+        // engine binary
+        std::cout << "info string simd " << build_simd_features() << "\n";
+        std::cout << "info string magics " << Magics::implementation() << "\n";
+        std::cout << "info string cpu topology " << affinity::describe(affinity::topology()) << "\n";
 
-            // engine options
-            std::cout << "option name Move Overhead type spin default " << engine->engine_options.MOVE_OVERHEAD_MS << " min 0 max 1000\n";
-            std::cout << "option name Threads type spin default " << engine->engine_options.MAX_THREADS
-                      << " min 1 max 8\n";
-            std::cout << "option name Hash type spin default " << engine->engine_options.HASH_SIZE_MB<< " min 1 max 4096\n";
-            std::cout << "option name Ponder type check default " << (engine->engine_options.PONDERING ? "true" : "false") << "\n";
-            // Required for lichess
-            std::cout << "option name UCI_ShowWDL type check default " << (engine->engine_options.UCI_SHOW_WDL ? "true" : "false") << "\n";
-            
-            #if defined(DEV) || defined(STATS)
-                std::cout << std::endl; // line break
-                // books
-                std::cout << "option name opening_book type string default " << engine->engine_options.opening_book_path << "\n";
-                std::cout << "option name syzygy type string default " << engine->engine_options.syzygy_path << "\n\n";
-                // search params
-                std::cout << "option name delta_prune_threshold type spin default " << engine->searcher->params.DELTA_PRUNE_THRESHOLD << " min 0 max 10000\n";
-                std::cout << "option name see_prune_threshold type spin default " << engine->searcher->params.SEE_PRUNE_THRESHOLD << " min -1000 max 1000\n";
-                //      aspiration
-                std::cout << "option name aspiration_start_depth type spin default " << engine->searcher->params.ASPIRATION_START_DEPTH << " min 1 max 32\n";
-                std::cout << "option name aspiration_window type spin default " << engine->searcher->params.ASPIRATION_WINDOW << " min 1 max 1000\n";
-                std::cout << "option name aspiration_depth_scale type spin default " << engine->searcher->params.ASPIRATION_DEPTH_SCALE << " min 0 max 100\n";
-                std::cout << "option name aspiration_research_scale type spin default " << engine->searcher->params.ASPIRATION_RESEARCH_SCALE << " min 0 max 1000\n";
-                //       draw/contempt
-                std::cout << "option name draw_eval type spin default " << engine->searcher->params.DRAW_EVAL << " min 0 max 1000\n";
-                std::cout << "option name contempt type spin default " << engine->searcher->params.CONTEMPT << " min 0 max 10\n";
-                //      reductions
-                std::cout << "option name r_nmp type spin default " << engine->searcher->params.R_NMP << " min 0 max 32\n";
-                //          lmr
-                std::cout << "option name lmr_move_order_threshold type spin default " << engine->searcher->params.LMR_MOVE_ORDER_THRESHOLD << " min 0 max 256\n";
-                std::cout << "option name lmr_depth_threshold type spin default " << engine->searcher->params.LMR_DEPTH_THRESHOLD << " min 0 max 32\n";
-                std::cout << "option name r_lmr_const type spin default " << static_cast<int>(100*engine->searcher->params.R_LMR_CONST) << " min 0 max 200\n";
-                std::cout << "option name r_lmr_denom type spin default " << static_cast<int>(100*engine->searcher->params.R_LMR_DENOM) << " min 100 max 500\n";
-                // line break
-                std::cout << std::endl; 
-            #endif
+        // engine options
+        std::cout << "option name Move Overhead type spin default " << engine->engine_options.MOVE_OVERHEAD_MS << " min 0 max 1000\n";
+        std::cout << "option name Threads type spin default " << engine->engine_options.MAX_THREADS
+                    << " min 1 max 8\n";
+        std::cout << "option name Hash type spin default " << engine->engine_options.HASH_SIZE_MB<< " min 1 max 4096\n";
+        std::cout << "option name Ponder type check default " << (engine->engine_options.PONDERING ? "true" : "false") << "\n";
+        // Required for lichess
+        std::cout << "option name UCI_ShowWDL type check default " << (engine->engine_options.UCI_SHOW_WDL ? "true" : "false") << "\n";
+        
+        #if defined(DEV) || defined(STATS)
+            std::cout << std::endl; // line break
+            // books
+            std::cout << "option name opening_book type string default " << engine->engine_options.opening_book_path << "\n";
+            std::cout << "option name syzygy type string default " << engine->engine_options.syzygy_path << "\n\n";
+            // search params
+            std::cout << "option name delta_prune_threshold type spin default " << engine->searcher->params.DELTA_PRUNE_THRESHOLD << " min 0 max 10000\n";
+            std::cout << "option name see_prune_threshold type spin default " << engine->searcher->params.SEE_PRUNE_THRESHOLD << " min -1000 max 1000\n";
+            //      aspiration
+            std::cout << "option name aspiration_start_depth type spin default " << engine->searcher->params.ASPIRATION_START_DEPTH << " min 1 max 32\n";
+            std::cout << "option name aspiration_window type spin default " << engine->searcher->params.ASPIRATION_WINDOW << " min 1 max 1000\n";
+            std::cout << "option name aspiration_depth_scale type spin default " << engine->searcher->params.ASPIRATION_DEPTH_SCALE << " min 0 max 100\n";
+            std::cout << "option name aspiration_research_scale type spin default " << engine->searcher->params.ASPIRATION_RESEARCH_SCALE << " min 0 max 1000\n";
+            //       draw/contempt
+            std::cout << "option name draw_eval type spin default " << engine->searcher->params.DRAW_EVAL << " min 0 max 1000\n";
+            std::cout << "option name contempt type spin default " << engine->searcher->params.CONTEMPT << " min 0 max 10\n";
+            //      reductions
+            std::cout << "option name r_nmp type spin default " << engine->searcher->params.R_NMP << " min 0 max 32\n";
+            //          lmr
+            std::cout << "option name lmr_move_order_threshold type spin default " << engine->searcher->params.LMR_MOVE_ORDER_THRESHOLD << " min 0 max 256\n";
+            std::cout << "option name lmr_depth_threshold type spin default " << engine->searcher->params.LMR_DEPTH_THRESHOLD << " min 0 max 32\n";
+            std::cout << "option name r_lmr_const type spin default " << static_cast<int>(100*engine->searcher->params.R_LMR_CONST) << " min 0 max 200\n";
+            std::cout << "option name r_lmr_denom type spin default " << static_cast<int>(100*engine->searcher->params.R_LMR_DENOM) << " min 100 max 500\n";
+            // line break
+            std::cout << std::endl; 
+        #endif
 
-            // logging
-            std::cout << "option name log_dir type string default " << Logging::log_dir << "\n";
-            std::cout << "option name uci_logging type check default " << (Logging::track_uci ? "true" : "false") << "\n";
-
-            std::cout << "uciok\n";
+        std::cout << "uciok\n";
     }
     else if (token == "isready") {
         std::cout << "readyok\n";
