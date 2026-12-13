@@ -12,6 +12,9 @@ struct SearchLimits {
     int time_limit_ms;
     int max_depth = MAX_DEPTH;
     int node_limit;
+    // thread separation
+    int start_depth = 1;
+    int depth_stride = 1;
     
     bool stopped;
     uint32_t poll_count = 0;
@@ -32,12 +35,14 @@ struct SearchLimits {
             stopped = true;
             return true;
         }
-        auto now = std::chrono::steady_clock::now();
-        auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
-        if (elapsed >= time_limit_ms && time_limit_ms > 0) {
-            stopped = true;
-            return true;
+        if (time_limit_ms > 0) {
+            auto now = std::chrono::steady_clock::now();
+            auto elapsed =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
+            if (elapsed >= time_limit_ms) {
+                stopped = true;
+                return true;
+            }
         }
         return false;
     }

@@ -594,7 +594,7 @@ int Searcher::negamax(int depth, int alpha, int beta, PV& pv,
         return params.DRAW_EVAL;
     }
 
-    if (depth == 0) {
+    if (depth <= 0) {
         return quiescence(alpha, beta, pv, limits, ply, depth, ply, tainted);
     }
 
@@ -754,7 +754,7 @@ int Searcher::negamax(int depth, int alpha, int beta, PV& pv,
     is futile, so we set a flag allowing this pruning               
      */
     if (depth <= 3
-        && !(alpha-beta > 1)
+        && !(beta-alpha > 1)
         && !in_check
         && abs(alpha) < 9000
         && (static_eval + (depth * params.FUTILITY_PRUNE_MARGIN) <= alpha)
@@ -935,12 +935,12 @@ SearchResult Searcher::search(RootMove root_moves[MAX_MOVES], int count, int dep
     bool is_capture;
 
     // --- aspiration search ---
-    
+    const bool use_aspiration = (depth >= params.ASPIRATION_START_DEPTH) && !previousPV.empty();
     int delta = params.ASPIRATION_WINDOW;
     int alpha = -MATE_SCORE;
     int beta = MATE_SCORE;
     
-    if (depth >= params.ASPIRATION_START_DEPTH) {
+    if (use_aspiration) {
         delta = std::max(delta, params.ASPIRATION_WINDOW + depth * params.ASPIRATION_DEPTH_SCALE);
         alpha = previousEval - delta;
         beta  = previousEval + delta;
@@ -1060,7 +1060,7 @@ SearchResult Searcher::search(RootMove root_moves[MAX_MOVES], int count, int dep
         }
 
         // aspiration check
-        if (!limits.should_stop(depth, (int)nodes) && (depth >= params.ASPIRATION_START_DEPTH)) {
+        if (!limits.should_stop(depth, (int)nodes) && use_aspiration) {
             if (iter_result.eval <= aspAlpha) {
                 #if defined(DEV) || defined(STATS)
                     STATS_ASPIRATION_FAILLOW(depth);
@@ -1094,7 +1094,22 @@ SearchResult Searcher::iterativeDeepening(Move first_moves[MAX_MOVES], int move_
     // nodes from prior iteration INIT
     std::fill(std::begin(node_count_table), std::end(node_count_table), 0);
 
-    int depth = 1;
+    // Initialize root moves before the loop so start_depth > 1 has a valid move list
+    TTEntry ttEntry = tt.probe(board.zobrist_hash);
+    Move ttMove = Move::NullMove();
+    if (ttEntry.key == board.zobrist_hash) {
+        #if defined(DEV) || defined(STATS)
+            STATS_TT_HIT(limits.start_depth, 0);
+        #endif
+        ttMove = ttEntry.bestMove;
+    }
+    orderedMoves(first_moves, move_count, board, 0, ttMove, {});
+
+    for (int i = 0; i < move_count; ++i) {
+        last_result.root_moves[i].move = first_moves[i];
+    }
+
+    int depth = limits.start_depth;
     nodes = 0;
 
     // Build NNUE accumulators for root position
@@ -1109,7 +1124,7 @@ SearchResult Searcher::iterativeDeepening(Move first_moves[MAX_MOVES], int move_
         g_stats.max_depth = depth;
 
         // --- move ordering ---
-        if (depth > 1) {
+        if (depth > limits.start_depth) {
             Move pvMove = last_result.bestMove;
             RootMove* root_moves = last_result.root_moves;
 
@@ -1131,23 +1146,6 @@ SearchResult Searcher::iterativeDeepening(Move first_moves[MAX_MOVES], int move_
                         return a.eval > b.eval;
                     return a.nodes > b.nodes;
                 });
-        } else {
-            // first search: order like typical mid-tree ordering   
-            // tt probe
-            TTEntry ttEntry = tt.probe(board.zobrist_hash);
-            Move ttMove = Move::NullMove();
-
-            if (ttEntry.key == board.zobrist_hash) {
-                #if defined(DEV) || defined(STATS)
-                    STATS_TT_HIT(depth, 0);
-                #endif
-                ttMove = ttEntry.bestMove;
-            }
-            orderedMoves(first_moves, move_count, board, 0, ttMove, {});
-
-            for (int i = 0; i < move_count; ++i) {
-                last_result.root_moves[i].move = first_moves[i];
-            }
         }
 
         // --- search ---

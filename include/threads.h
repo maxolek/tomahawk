@@ -27,7 +27,7 @@
 
 class HelperThread {
 public:
-    HelperThread(NNUE& nnue, TranspositionTable& tt,
+    HelperThread(int thread_idx, NNUE& nnue, TranspositionTable& tt,
                  const std::vector<int>& cpus, const std::vector<int>& fallback_cpus);
     ~HelperThread();
     HelperThread(const HelperThread&) = delete;
@@ -68,6 +68,7 @@ private:
     bool exiting = false;
     SearchStats last_search_stats;
     std::thread thread; // started last, after everything it uses exists
+    const int thread_idx;
 };
 
 struct ThreadVoteResult {

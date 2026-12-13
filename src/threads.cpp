@@ -8,6 +8,9 @@
 
 namespace {
 
+constexpr int VOTE_SCORE_CLAMP = 10000;
+constexpr int VOTE_BASE_OFFSET = 14;
+
 struct CandidateVote {
     Move move;
     int eval;
@@ -19,7 +22,7 @@ struct CandidateVote {
 struct VoteTally {
     Move move;
     int count = 0;
-    int weight = 0; // sum of depths (instead of counts)
+    int weight = 0; // depth+eval weighted
     bool includes_main = false;
     size_t representative = 0;
 };
@@ -51,12 +54,13 @@ PV helper_pv(Move best_move, const std::vector<Move>& line) {
 // HelperThread
 // ------------------------------------------------------------
 
-HelperThread::HelperThread(NNUE& nnue, TranspositionTable& tt,
+HelperThread::HelperThread(int idx, NNUE& nnue, TranspositionTable& tt,
                            const std::vector<int>& assigned_cpus, const std::vector<int>& fallback_assignment)
     : movegen(board),
       searcher(std::make_unique<Searcher>(board, movegen, nnue, acc, tt)),
       cpus(assigned_cpus),
-      fallback_cpus(fallback_assignment) {
+      fallback_cpus(fallback_assignment),
+      thread_idx(idx) {
     searcher->is_main = false;
     thread = std::thread(&HelperThread::loop, this);
 }
@@ -75,7 +79,15 @@ void HelperThread::start(const Board& root, const SearchLimits& search_limits, c
     {
         std::lock_guard<std::mutex> lock(mutex);
         board = root;
+
         limits = search_limits;
+        limits.start_depth = 1 + (thread_idx % 2);
+        limits.depth_stride = 2;
+        limits.time_limit_ms = 0; // Helpers rely on stop_signal, not independent clocks
+        limits.node_limit = 0;    // Helpers rely on stop_signal, not per-thread node caps
+        limits.stopped = false;
+        limits.poll_count = 0;
+
         searcher->params = params;
         searching = true;
     }
@@ -154,7 +166,9 @@ void SearchThreadPool::set_helpers(int count, NNUE& nnue, TranspositionTable& tt
             ? placement.threads[slot] : std::vector<int>{};
         const std::vector<int> fallback = slot < placement.unpinned.size()
             ? placement.unpinned[slot] : std::vector<int>{};
-        helpers.push_back(std::make_unique<HelperThread>(nnue, tt, cpus, fallback));
+        helpers.push_back(std::make_unique<HelperThread>(
+            i+1, nnue, tt, cpus, fallback
+        ));
     }
     for (const auto& helper : helpers) helper->wait_until_placed();
 }
@@ -187,6 +201,16 @@ ThreadVoteResult SearchThreadPool::vote(const SearchResult& main_result, int mai
         });
     }
 
+    // 1. Find minimum eval among all valid candidates
+    int min_eval = std::numeric_limits<int>::max();
+    for (const auto& candidate : candidates) {
+        if (!Move::SameMove(candidate.move, Move::NullMove())) {
+            const int clamped = std::clamp(candidate.eval, -VOTE_SCORE_CLAMP, VOTE_SCORE_CLAMP);
+            min_eval = std::min(min_eval, clamped);
+        }
+        if (min_eval == std::numeric_limits<int>::max()) min_eval = 0;
+    }
+
     std::vector<VoteTally> tallies;
     for (size_t i = 0; i < candidates.size(); ++i) {
         const CandidateVote& candidate = candidates[i];
@@ -200,8 +224,12 @@ ThreadVoteResult SearchThreadPool::vote(const SearchResult& main_result, int mai
             tally = std::prev(tallies.end());
         }
 
+        // 2. Weight by (eval - min_eval + offset) * depth
+        // Adding a base constant (e.g., 14 cp) ensures equal-eval moves still scale by depth
+        const int clamped_eval = std::clamp(candidate.eval, -VOTE_SCORE_CLAMP, VOTE_SCORE_CLAMP);
+        const int score_bonus = std::max(0, clamped_eval - min_eval) + VOTE_BASE_OFFSET;
         ++tally->count;
-        tally->weight += std::max(candidate.depth, 0);
+        tally->weight += score_bonus * std::max(candidate.depth, 1);
 
         tally->includes_main = tally->includes_main || candidate.main_thread;
         if (better_candidate(candidate, candidates[tally->representative]))
