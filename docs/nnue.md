@@ -73,11 +73,12 @@ flowchart TB
 | Output buckets | 8 (material count) |
 | Output | 1 |
 | Weight dtypes | L0 weights/bias: i16 · L1/L2/L3 weights: i8 · L1/L2/L3 bias: i32 |
-| QA / QB / QC | 127 / 64 / 64 |
-| Bias quant scale | L1 bias: QA×QB · L2 bias: QA×QB×QC · L3 bias: QA×QB×QC² |
+| Quantisation | `THL1`: QA=127; `THQ1`: QA=255, pair products shifted right 9 bits to QP=127 |
+| QB / QC | 64 / 64 |
+| Bias quant scale | L1 bias: QP×QB · L2 bias: QP×QB×QC · L3 bias: QP×QB×QC² |
 | Exported tensor parameters | 8,001,160 (runtime arrays) |
 | Training parameter estimate | ≈8.79M including the historical factoriser |
-| Weight file size | 15,867,712 bytes (15.87 MB / 15.13 MiB) |
+| Weight file size | 15,867,680-byte tensor payload; headered exports are padded to 15,867,712 bytes |
 | Output scale | 400 |
 
 ---
@@ -156,10 +157,10 @@ flowchart TB
 | Concatenated width | 1024 | 2048 |
 | Extra hidden layers | L1 (16), L2 (32), each SCReLU, per output bucket | none |
 | Final linear | L3: 32 → 8, select 1 | L1: 2048 → 8, select 1 |
-| QA / QB / QC | 127 / 64 / 64 | 255 / 64 / — |
-| Weight dtypes | L0 i16 · L1–L3 weights i8 · L1–L3 bias i32 | Historical exporter confirmation pending |
+| Quantisation | `THL1` QA=127 or `THQ1` QA=255 → QP=127 | `THS1`; QA=255 |
+| Weight dtypes | L0 i16 · L1–L3 weights i8 · L1–L3 bias i32 | `THS1`: L0 i16, head i8/i32 |
 | Training parameter estimates (with factoriser) | ≈8.79M | ≈8.67M |
-| Bundled weight file size | 15,867,712 bytes | 15,763,520 bytes |
+| Bundled weight file size | 15,867,680-byte payload; 15,867,712 bytes with a header and alignment padding | 15,763,520 bytes for the bundled legacy artifact |
 | Output scale | 400 | 400 |
 
 ---
@@ -263,22 +264,26 @@ An accumulator caches bias plus the sum of active feature weights before activat
 
 ### Quantized inference
 
-CReLU clips a value; SCReLU clips and squares it. V3 clamps L0 to `QA = 127`, multiplies matching positions in its first and second 512-value halves, and concatenates the resulting 512 values from each perspective. It never multiplies an STM value by an NTM value.
+CReLU clips a value; SCReLU clips and squares it. `THL1` files clamp L0 to `QA = 127` and use the raw pairwise products. `THQ1` files clamp to `QA = 255` and shift each pairwise product right by 9 bits, giving the dense layers an effective pairwise scale `QP = 127`. Both formats multiply matching positions in each perspective's first and second 512-value halves, then concatenate the results; neither multiplies an STM value by an NTM value.
 
-The dense stages divide accumulated products by `QA`, then `QA * QB`, then `QA * QB * QC` before adding their respective biases. Hidden SCReLU bounds are `QA * QB` and `QA * QB * QC`. After the output bias, the score is multiplied by 400 and divided by `QA * QB * QC * QC`. The diagram's final scaling box summarizes these fixed-point operations.
+New v3 training defaults to `QA = 255` and exports `THQ1`. Use `--QA 127` to train and export the legacy `THL1` format; the loader selects the correct inference scale from the file header.
 
-The active v3 build loads 8,001,160 tensor elements occupying 15,867,712 bytes. Training-only factoriser parameters are not extra runtime tensors. The historical v2 small net uses int16 L0 weights/biases and int16 head weights/biases; its output head is decoded by the `SMALL_NET` loader, not the v3 loader. See the [weights profiles](../nnue/weights/readme.md) for artifact details.
+The first dense stage divides accumulated products by `QA` for `THL1`; the `THQ1` pairwise shift already supplies that scaling, so no additional division is applied. Later stages use `QP * QB` and `QP * QB * QC` before adding their respective biases. Hidden SCReLU bounds are `QP * QB` and `QP * QB * QC`. After the output bias, the score is multiplied by 400 and divided by `QP * QB * QC * QC`. The diagram's final scaling box summarizes these fixed-point operations.
+
+On AVX-VNNI builds, `THQ1` uses a dense L1 byte-dot kernel with four shifted products packed per output lane; its derived weight layout adds 128 KiB per `NNUE` object. `THL1` and AVX2-only builds retain the sparse AVX2 L1 kernel. This is compile-target selection, not runtime CPU dispatch.
+
+The active v3 build loads 8,001,160 tensor elements occupying 15,867,680 bytes. Training-only factoriser parameters are not extra runtime tensors. Loaders require an explicit header: `THL1` or `THQ1` for v3 and `THS1` for v2. Headerless files and the historical small-net int16 output head are not supported. The only checked-in network is the headerless historical small-net int16-head artifact, so it is rejected; no compatible network is currently bundled. Export a fresh network with the current trainer before building an engine. The small-net output head is decoded by the `SMALL_NET` loader, not the v3 loader. See the [weights profiles](../nnue/weights/readme.md) for artifact details.
 
 ### Small-net comparison build
 
 The direct-output small network can be built separately from the default big network with `-DSMALL_NET=ON`. This selects both `loadSmall()` and the stack-aware small evaluator; it does not change the default build. For an A/B binary, configure a separate build directory and name the executable, for example:
 
 ```sh
-cmake -S . -B build-smallnet -DCMAKE_BUILD_TYPE=Prod -DVERSION=stats_smallnet -DSMALL_NET=ON
+cmake -S . -B build-smallnet -DCMAKE_BUILD_TYPE=Prod -DVERSION=stats_smallnet -DSMALL_NET=ON -DEVALFILE=/path/to/THS1-network.bin
 cmake --build build-smallnet
 ```
 
-The small head uses the same incremental feature transformer and per-search-thread accumulator stacks. `loadSmall()` supports the historical int16 head (bucket-major weights and int16 biases) and the current int8-weight export (column-major weights and int32 biases), identifying them by their padded tensor sizes. Both use the same SCReLU scaling. The selected head's SCReLU dot product is SIMD-vectorized (including AVX2 on x86); the big network's sparse AVX2 kernel is specific to its pairwise-multiply layer and is not applicable to this single-output head.
+The small head uses the same incremental feature transformer and per-search-thread accumulator stacks. `SMALL_NET` requires a `THS1` file with an int8-weight/int32-bias head; the historical int16-head artifact is rejected. On AVX-VNNI builds, the head splits each 16-bit SCReLU value into low/high bytes and uses two exact byte-dot-products; other AVX2 builds use the fused 64-bit accumulation path. The VNNI path is checked against the scalar and AVX2 results by `nnue_test`.
 
 ### Evaluation invariants
 

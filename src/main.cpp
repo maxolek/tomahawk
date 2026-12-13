@@ -3,6 +3,9 @@
 #include <engine.h>
 #include <board.h>
 #include <precomp.h>
+#include <exception>
+#include <iostream>
+#include <memory>
 
 #ifdef _WIN32
     #include <windows.h>
@@ -59,8 +62,14 @@ int main() {
 #endif
 
     // engine
-    static Engine engine;
-    UCI uci(engine);
+    std::unique_ptr<Engine> engine;
+    try {
+        engine = std::make_unique<Engine>();
+    } catch (const std::exception& error) {
+        std::cerr << "Tomahawk startup failed: " << error.what() << '\n';
+        return 1;
+    }
+    UCI uci(*engine);
 
     // Searches run on a worker thread while this loop continues reading commands.
     uci.loop();

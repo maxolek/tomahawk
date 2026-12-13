@@ -64,9 +64,12 @@ constexpr int L2_SIZE = 16;
 constexpr int L3_SIZE = 32;
 
 // Quantisation factors used in training
-constexpr int QA = 127; // L0 (feature-transformer) [must fit in screlu int32]
+constexpr int QA = 255;        // Modern THQ1 feature-transformer scale
+constexpr int LEGACY_QA = 127; // THL1 feature-transformer scale
 constexpr int QB = 64;  // L1 weights
 constexpr int QC = 64;  // L2+3 weights
+constexpr int QP = 127; // QP-shifted pairwise product scale for QA=255, shift=9
+constexpr int QP_SHIFT = 9;
 constexpr int SCALE = 400;
 
 #endif // SMALL_NET

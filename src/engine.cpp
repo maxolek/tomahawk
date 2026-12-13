@@ -23,7 +23,6 @@ Engine::Engine() : tt(engine_options.HASH_SIZE_MB) {
     movegen = std::make_unique<MoveGenerator>(search_board);
     tt.clear();
 
-    nnue.load(g_nnue_data, g_nnue_size);
     searcher = std::make_unique<Searcher>(search_board, *movegen, nnue, nnue.acc_state, tt);
 
     book.load(engine_options.opening_book_path);
