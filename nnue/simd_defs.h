@@ -14,6 +14,7 @@ template <typename T> static inline T vec_set_64(int64_t x);
 template <typename T> static inline void vec_set_zero(T &x);
 
 template <typename T_in, typename T_out> static inline T_out vec_load(const T_in* x);
+template <typename T_in, typename T_out> static inline T_out vec_load_unaligned(const T_in* x);
 template <typename T_in, typename T_out> static inline void vec_store(T_out* to, T_in from);
 
 template <typename T> static inline T vec_unpacklo64(T x, T y);
@@ -23,10 +24,10 @@ template <typename T_out, typename T_in> static inline T_out vec_hi_half(T_in x)
 
 template <typename T> static inline T vec_shift_left64(T x, int shift);
 template <typename T> static inline T vec_shift_right64(T x, int shift);
-// Byte shifts, shuffles, permutes and lane extracts encode their control as an
+// Shifts, shuffles, permutes and lane extracts encode their control as an
 // instruction immediate, so it is a template argument rather than a runtime
 // parameter (Clang, and GCC at -O0, reject non-constant immediates):
-//   vec_shift_right256<shift>(x), vec_shuffle32<imm>(x),
+//   vec_shift_right16<shift>(x), vec_shift_right256<shift>(x), vec_shuffle32<imm>(x),
 //   vec_permute2x128<imm>(x, y), vec_extract_256_128<index>(x)
 
 template <typename T> static inline T vec_add16(T x, T y);
@@ -57,6 +58,7 @@ template <typename T_in, typename T_out> static inline T_out vec_convert_si128_3
 template <typename T_in, typename T_out> static inline T_out vec_convert_si128_64(T_in x);
 
 template <typename T> static inline T vec_and(T x, T y);
+template <typename T> static inline T vec_packus16_to_u8(T first, T second);
 
 // ============================================================
 // x86 (AVX2) specializations
@@ -99,6 +101,12 @@ template <> inline vec256_t vec_load<int64_t, vec256_t>(const int64_t* x) {
 template <> inline vec256_t vec_load<vec256_t, vec256_t>(const vec256_t* x) { 
     return _mm256_load_si256(x); 
 }
+template <> inline vec256_t vec_load_unaligned<int8_t, vec256_t>(const int8_t* x) {
+    return _mm256_loadu_si256(reinterpret_cast<const vec256_t*>(x));
+}
+template <> inline vec256_t vec_load_unaligned<int16_t, vec256_t>(const int16_t* x) {
+    return _mm256_loadu_si256(reinterpret_cast<const vec256_t*>(x));
+}
 
 // store
 template <> inline void vec_store<vec256_t, vec256_t>(vec256_t* to, vec256_t from) { 
@@ -138,6 +146,10 @@ template <> inline vec256_t vec_shift_right64<vec256_t>(vec256_t x, int shift) {
 }
 template <int shift> static inline vec256_t vec_shift_right256(vec256_t x) {
     return _mm256_srli_si256(x, shift);
+}
+template <int shift> static inline vec256_t vec_shift_right16(vec256_t x) {
+    static_assert(shift >= 0 && shift < 16);
+    return _mm256_srli_epi16(x, shift);
 }
 
 // halves
@@ -191,6 +203,9 @@ template <> inline vec256_t vec_madd_i16_i8<vec256_t>(vec256_t acc, vec256_t val
 
 template <> inline vec256_t vec_mullo16<vec256_t>(vec256_t x, vec256_t y) { 
     return _mm256_mullo_epi16(x, y); 
+}
+inline vec256_t vec_shift_right9_epi16(vec256_t x) {
+    return _mm256_srli_epi16(x, 9);
 }
 template <> inline vec256_t vec_mullo32<vec256_t>(vec256_t x, vec256_t y) { 
     return _mm256_mullo_epi32(x, y); 
@@ -250,6 +265,16 @@ template <int index> static inline vec128_t vec_extract_256_128(vec256_t x) {
 template <> inline vec256_t vec_and<vec256_t>(vec256_t x, vec256_t y) {
     return _mm256_and_si256(x, y);
 }
+template <> inline vec256_t vec_packus16_to_u8<vec256_t>(vec256_t first, vec256_t second) {
+    // AVX2 packs within 128-bit lanes; reorder to restore input element order.
+    const vec256_t packed = _mm256_packus_epi16(first, second);
+    return _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
+}
+#if defined(__AVXVNNI__)
+inline vec256_t vec_dpbusd_u8_i8(vec256_t acc, vec256_t activations, vec256_t weights) {
+    return _mm256_dpbusd_avx_epi32(acc, activations, weights);
+}
+#endif
 
 
 // ============================================================
@@ -333,6 +358,15 @@ template <> inline vec256_t vec_load<vec256_t, vec256_t>(const vec256_t* x) {
     const int8_t* p = reinterpret_cast<const int8_t*>(x);
     return { vld1q_s8(p), vld1q_s8(p + 16) };
 }
+template <> inline vec256_t vec_load_unaligned<int8_t, vec256_t>(const int8_t* x) {
+    return { vld1q_s8(x), vld1q_s8(x + 16) };
+}
+template <> inline vec256_t vec_load_unaligned<int16_t, vec256_t>(const int16_t* x) {
+    return {
+        vreinterpretq_s8_s16(vld1q_s16(x)),
+        vreinterpretq_s8_s16(vld1q_s16(x + 8))
+    };
+}
  
 // store
 template <> inline void vec_store<vec256_t, vec256_t>(vec256_t* to, vec256_t from) {
@@ -396,6 +430,13 @@ template <int shift> static inline vec256_t vec_shift_right256(vec256_t x) {
         vld1q_u8(bytes),
         vdupq_n_u8(static_cast<uint8_t>(shift)));
     return { vqtbl1q_s8(x.lo, indices), vqtbl1q_s8(x.hi, indices) };
+}
+template <int shift> static inline vec256_t vec_shift_right16(vec256_t x) {
+    static_assert(shift >= 0 && shift < 16);
+    return {
+        vreinterpretq_s8_u16(vshrq_n_u16(vreinterpretq_u16_s8(x.lo), shift)),
+        vreinterpretq_s8_u16(vshrq_n_u16(vreinterpretq_u16_s8(x.hi), shift))
+    };
 }
 
 template <> inline vec256_t vec_lo_half<vec256_t>(vec256_t x) {
@@ -471,6 +512,12 @@ template <> inline vec256_t vec_mullo16<vec256_t>(vec256_t x, vec256_t y) {
     return {
         vreinterpretq_s8_s16(vmulq_s16(vreinterpretq_s16_s8(x.lo), vreinterpretq_s16_s8(y.lo))),
         vreinterpretq_s8_s16(vmulq_s16(vreinterpretq_s16_s8(x.hi), vreinterpretq_s16_s8(y.hi)))
+    };
+}
+inline vec256_t vec_shift_right9_epi16(vec256_t x) {
+    return {
+        vreinterpretq_s8_u16(vshrq_n_u16(vreinterpretq_u16_s8(x.lo), 9)),
+        vreinterpretq_s8_u16(vshrq_n_u16(vreinterpretq_u16_s8(x.hi), 9))
     };
 }
 template <> inline vec256_t vec_mullo32<vec256_t>(vec256_t x, vec256_t y) {
@@ -584,6 +631,18 @@ template <int index> static inline vec128_t vec_extract_256_128(vec256_t x) {
 // and
 template <> inline vec256_t vec_and<vec256_t>(vec256_t x, vec256_t y) {
     return { vandq_s8(x.lo, y.lo), vandq_s8(x.hi, y.hi) };
+}
+template <> inline vec256_t vec_packus16_to_u8<vec256_t>(vec256_t first, vec256_t second) {
+    const uint8x16_t first_packed = vcombine_u8(
+        vqmovun_s16(vreinterpretq_s16_s8(first.lo)),
+        vqmovun_s16(vreinterpretq_s16_s8(first.hi)));
+    const uint8x16_t second_packed = vcombine_u8(
+        vqmovun_s16(vreinterpretq_s16_s8(second.lo)),
+        vqmovun_s16(vreinterpretq_s16_s8(second.hi)));
+    return {
+        vreinterpretq_s8_u8(first_packed),
+        vreinterpretq_s8_u8(second_packed)
+    };
 }
 
 

@@ -1,6 +1,8 @@
 #ifndef SIMD_H
 #define SIMD_H
 
+#include <algorithm>
+
 #include "helpers.h"
 #include "network.h"
 #include "simd_defs.h"
@@ -170,22 +172,6 @@ inline int64_t hsum_epi64(vec256_t v) {
 // ---------- FORWARD PASS -----------
 
 #ifdef SMALL_NET
-// Fused SCReLU and int16 output weights for the historical v2 export.
-inline int64_t dot_screlu_i16(const int16_t* values, const int16_t* weights, int16_t qa) {
-    auto even = zeros256;
-    auto odd = zeros256;
-    const auto cap = vec_set_32<vec256_t>(qa);
-    for (int i = 0; i < L1_SIZE; i += 8) {
-        auto x = vec_convert_16_32<vec128_t, vec256_t>(vec_load<int16_t, vec128_t>(values + i));
-        x = vec_clamp32(x, zeros256, cap);
-        x = vec_mullo32(x, x);
-        const auto w = vec_convert_16_32<vec128_t, vec256_t>(vec_load<int16_t, vec128_t>(weights + i));
-        even = vec_add64(even, vec_mul32(x, w));
-        odd = vec_add64(odd, vec_mul32(vec_shift_right64(x, 32), vec_shift_right64(w, 32)));
-    }
-    return hsum_epi64(vec_add64(even, odd));
-}
-
 // Fused SCReLU and int8 output weights. Widen activations before squaring
 // (255^2 exceeds signed int16), then accumulate products in 64 bits.
 // Inputs use the current accumulator width; arrays must have L1_SIZE entries.
@@ -230,15 +216,77 @@ inline int64_t dot_screlu_fused_avx2(
 
     return hsum_epi64(vec_add64<vec256_t>(even, odd));
 }
+
+#if defined(__AVXVNNI__)
+// Split each unsigned SCReLU square into bytes for exact DPBUSD accumulation.
+inline int64_t dot_screlu_fused_avxvnni(
+    const int16_t* values,
+    const int8_t* weights
+) {
+    static_assert(L1_SIZE % 32 == 0);
+    static_assert(int64_t(L1_SIZE) * UINT8_MAX * 128 <= INT32_MAX,
+                  "Split-byte VNNI accumulators must fit in int32");
+
+    const vec256_t zero = zeros256;
+    const vec256_t cap = vec_set_16<vec256_t>(QA);
+    const vec256_t byte_mask = vec_set_16<vec256_t>(0xff);
+    vec256_t low_acc[4] = {zero, zero, zero, zero};
+    vec256_t high_acc[4] = {zero, zero, zero, zero};
+
+    for (int i = 0, block = 0; i < L1_SIZE; i += 32, ++block) {
+        const vec256_t x0 = vec_clamp16<vec256_t>(
+            vec_load_unaligned<int16_t, vec256_t>(values + i), zero, cap);
+        const vec256_t x1 = vec_clamp16<vec256_t>(
+            vec_load_unaligned<int16_t, vec256_t>(values + i + 16), zero, cap);
+        const vec256_t sq0 = vec_mullo16<vec256_t>(x0, x0);
+        const vec256_t sq1 = vec_mullo16<vec256_t>(x1, x1);
+
+        const vec256_t low_bytes = vec_packus16_to_u8<vec256_t>(
+            vec_and<vec256_t>(sq0, byte_mask),
+            vec_and<vec256_t>(sq1, byte_mask));
+        const vec256_t high_bytes = vec_packus16_to_u8<vec256_t>(
+            vec_shift_right16<8>(sq0),
+            vec_shift_right16<8>(sq1));
+        const vec256_t w = vec_load_unaligned<int8_t, vec256_t>(weights + i);
+        const int stream = block & 3;
+
+        low_acc[stream] =
+            vec_dpbusd_u8_i8(low_acc[stream], low_bytes, w);
+        high_acc[stream] =
+            vec_dpbusd_u8_i8(high_acc[stream], high_bytes, w);
+    }
+
+    vec256_t low_total = vec_add32<vec256_t>(low_acc[0], low_acc[1]);
+    low_total = vec_add32<vec256_t>(low_total, low_acc[2]);
+    low_total = vec_add32<vec256_t>(low_total, low_acc[3]);
+    vec256_t high_total = vec_add32<vec256_t>(high_acc[0], high_acc[1]);
+    high_total = vec_add32<vec256_t>(high_total, high_acc[2]);
+    high_total = vec_add32<vec256_t>(high_total, high_acc[3]);
+
+    alignas(32) int32_t low_lanes[8];
+    alignas(32) int32_t high_lanes[8];
+    vec_store<vec256_t, int32_t>(low_lanes, low_total);
+    vec_store<vec256_t, int32_t>(high_lanes, high_total);
+
+    int64_t low_sum = 0;
+    int64_t high_sum = 0;
+    for (int lane = 0; lane < 8; ++lane) {
+        low_sum += low_lanes[lane];
+        high_sum += high_lanes[lane];
+    }
+
+    return low_sum + high_sum * 256;
+}
+#endif
 #endif
 
 
 #else // big net
 // ---------- feature transformer -----------
 
-// Preserve the pairwise products in int16 for the first dense layer.
+// Preserve legacy, unshifted pairwise products in int16 for the first dense layer.
 inline void pairwise_mul_simd(const int16_t* stm, const int16_t* ntm, int16_t* result) {
-    static_assert(QA > 0 && int64_t(QA) * QA <= INT16_MAX,
+    static_assert(LEGACY_QA > 0 && int64_t(LEGACY_QA) * LEGACY_QA <= INT16_MAX,
                   "Pairwise activations must fit signed int16");
     static_assert(L1_SIZE % 32 == 0, "Each perspective must contain whole SIMD vectors");
     
@@ -251,6 +299,42 @@ inline void pairwise_mul_simd(const int16_t* stm, const int16_t* ntm, int16_t* r
         vec_store<vec256_t, int16_t>(result + i, us);
         vec_store<vec256_t, int16_t>(result + HALF + i, them);
     }
+}
+
+inline void pairwise_mul_qp_shift_simd(
+    const int16_t* stm,
+    const int16_t* ntm,
+    int16_t* result
+) {
+    static_assert(QP > 0 && QP <= INT16_MAX,
+                  "QP-shifted pairwise products must fit signed int16");
+    static_assert(QP_SHIFT == 9, "SIMD pairwise shift must match QP_SHIFT");
+    static_assert(L1_SIZE % 32 == 0, "Each perspective must contain whole SIMD vectors");
+
+    constexpr int HALF = L1_SIZE / 2;
+    for (int i = 0; i < HALF; i += 16) {
+        const auto us = vec_shift_right9_epi16(vec_mullo16(
+            vec_load<int16_t, vec256_t>(stm + i),
+            vec_load<int16_t, vec256_t>(stm + HALF + i)
+        ));
+        const auto them = vec_shift_right9_epi16(vec_mullo16(
+            vec_load<int16_t, vec256_t>(ntm + i),
+            vec_load<int16_t, vec256_t>(ntm + HALF + i)
+        ));
+        vec_store<vec256_t, int16_t>(result + i, us);
+        vec_store<vec256_t, int16_t>(result + HALF + i, them);
+    }
+}
+
+inline void pairwise_mul_qp_shift_simd(
+    const int16_t* stm,
+    const int16_t* ntm,
+    int32_t* result
+) {
+    alignas(VEC_ALIGN) int16_t pairwise[L1_SIZE];
+    pairwise_mul_qp_shift_simd(stm, ntm, pairwise);
+    for (int i = 0; i < L1_SIZE; ++i)
+        result[i] = pairwise[i];
 }
 
 inline void pairwise_mul_simd(
@@ -304,11 +388,13 @@ inline void pairwise_mul_simd(
 
 // -------------- weight transforms -------------
 
-// First dense layer only: values are in [0, QA^2], weights in [-128, 127].
+// First dense layer takes the maximum of legacy LEGACY_QA^2 and QP-shifted products.
 // The absolute sum bound also protects every partial sum and horizontal add.
 // Promote the result before adding the bias; later layers still require int64.
 inline int32_t dot_pairwise_i16_i8(const int16_t* a, const int8_t* w) {
-    static_assert(int64_t(L1_SIZE) * QA * QA * 128 <= INT32_MAX,
+    constexpr int MAX_PAIRWISE =
+        LEGACY_QA * LEGACY_QA > QP ? LEGACY_QA * LEGACY_QA : QP;
+    static_assert(int64_t(L1_SIZE) * MAX_PAIRWISE * 128 <= INT32_MAX,
                   "First dense layer sum must fit signed int32");
     static_assert(L1_SIZE % 32 == 0, "Dot product requires whole SIMD vectors");
     auto acc0 = zeros256;
@@ -384,6 +470,39 @@ inline int64_t dot_i32_i8_widen(const int32_t* a, const int8_t* w, int size) {
     return hsum_epi64(acc_lo) + hsum_epi64(acc_hi);
 }
 
+#ifndef SMALL_NET
+// Fused SCReLU and second dense layer using the shared AVX2/NEON vector API.
+inline void l2_screlu_simd(
+    const int32_t* x,
+    const int64_t (*w_by_input)[L3_SIZE],
+    int64_t* out,
+    int32_t cap
+) {
+    static_assert(L3_SIZE % 4 == 0, "four 64-bit outputs per vector");
+    static_assert(int64_t(QP) * QB * QP * QB <= INT32_MAX,
+                  "SCReLU square must fit a signed 32-bit lane");
+
+    vec256_t acc[L3_SIZE / 4];
+    for (vec256_t& value : acc)
+        value = zeros256;
+
+    for (int i = 0; i < L2_SIZE; ++i) {
+        const int32_t clipped = std::clamp(x[i], 0, cap);
+        const vec256_t xi = vec_set_32<vec256_t>(clipped * clipped);
+        for (int o = 0; o < L3_SIZE; o += 4) {
+            const vec256_t weights = vec_load<int64_t, vec256_t>(w_by_input[i] + o);
+            acc[o / 4] = vec_add64<vec256_t>(
+                acc[o / 4],
+                vec_mul32<vec256_t>(xi, weights)
+            );
+        }
+    }
+
+    for (int o = 0; o < L3_SIZE; o += 4)
+        vec_store<vec256_t, int64_t>(out + o, acc[o / 4]);
+}
+#endif
+
 #endif // FOWARD PASS SMALL/BIG NET
 
 // ----------- activations -------------
@@ -440,7 +559,7 @@ inline void activate_screlu64(const int32_t* in, int64_t* out, int size, int32_t
 }
 
 // ============================================================
-// AVX2 inference kernels
+// AVX2 / AVX-VNNI inference kernels
 // ============================================================
 // Integer-exact replacements for the dense layers above: they produce the same
 // sums, only with fewer instructions. Other targets use the generic kernels.
@@ -450,12 +569,22 @@ inline void activate_screlu64(const int32_t* in, int64_t* out, int size, int32_t
 // first dense layer: CReLU of both accumulators, pairwise multiply, and the 1024 -> 16 affine product
 // after CReLU most pairwise products are zero, so the products are grouped in in16 pairs
 // and only non-zero pairs are multiplied, each against all 16 outputs at once
-// p[i] = clamp(us[i], 0, QA) * clamp(us[i + HALF], 0, QA) 
+// p[i] = clamp(us[i], 0, feature_qa) * clamp(us[i + HALF], 0, feature_qa)
+// QP-shifted nets shift p right before the first dense layer.
 // sums[o] = bias[o] + sum_i p[i] * w_pairs[o][i]
-inline void l1_sparse_avx2(const int16_t* us, const int16_t* them, 
-                            const int16_t (*w_pairs)[2 * L2_SIZE], int32_t* sums) {
+inline void l1_sparse_avx2(
+    const int16_t* us,
+    const int16_t* them,
+    const int16_t (*w_pairs)[2 * L2_SIZE],
+    int32_t* sums,
+    int16_t feature_qa,
+    bool qp_shift
+) {
     static_assert(L2_SIZE == 16,  "one input pair is multiplied into two 8-lane accumulators");
-    static_assert(int64_t(QA) * QA < 32768, "pairwise products must be non-negative int16");
+    static_assert(int64_t(LEGACY_QA) * LEGACY_QA <= INT16_MAX
+                      && int64_t(QA) * QA <= UINT16_MAX
+                      && QP <= INT16_MAX,
+                  "Legacy products must fit signed int16 and QP-shifted products unsigned int16");
     static_assert(L1_SIZE % 256 == 0, "whole 64-pair mask words per perspective");
 
     constexpr int HALF = L1_SIZE / 2;
@@ -464,7 +593,7 @@ inline void l1_sparse_avx2(const int16_t* us, const int16_t* them,
     uint64_t masks[WORDS];
 
     const __m256i zero = _mm256_setzero_si256();
-    const __m256i qa   = _mm256_set1_epi16(QA);
+    const __m256i qa   = _mm256_set1_epi16(feature_qa);
 
     // within layer transforms
     // (crelu + pairmul) for both perspectives
@@ -484,7 +613,9 @@ inline void l1_sparse_avx2(const int16_t* us, const int16_t* them,
                     _mm256_load_si256(reinterpret_cast<const __m256i*>(acc + HALF + i)), zero), qa);
                 
                 // pair-mul
-                const __m256i p = _mm256_mullo_epi16(a, b);
+                __m256i p = _mm256_mullo_epi16(a, b);
+                if (qp_shift)
+                    p = _mm256_srli_epi16(p, QP_SHIFT);
                 _mm256_store_si256(reinterpret_cast<__m256i*>(act + (perspective * HALF + i) / 2), p);
 
                 const unsigned nz = static_cast<unsigned>(
@@ -497,10 +628,6 @@ inline void l1_sparse_avx2(const int16_t* us, const int16_t* them,
         }
     }
 
-    // (sparse) affine transform
-    // walk the non-zero pairs, alternating two accumulator pairs so the 
-    // multiply-adds (single multi-cycle instruction on AVX-VNNI target)
-    // do not form one long dependency chain
     __m256i a0 = zero, a1 = zero, b0 = zero, b1 = zero;
     for (int word = 0; word < WORDS; word++) {
         uint64_t mask = masks[word];
@@ -536,13 +663,80 @@ inline void l1_sparse_avx2(const int16_t* us, const int16_t* them,
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(sums + 8), s1);
 }
 
-// Second dense layer, output-parallel: out[o] = sum_i x[i] * w[i][o] with exact
-// 64-bit products (each x[i] fits a signed 32-bit lane).
-inline void l2_avx2(const int32_t* x, const int64_t (*w_by_input)[L3_SIZE], int64_t* out) {
+#if defined(__AVXVNNI__)
+// QP-shifted L1: four uint8 activations and four int8 weights per output lane.
+inline void l1_dense_avxvnni(
+    const int16_t* us,
+    const int16_t* them,
+    const int8_t (*w_quads)[L2_SIZE][4],
+    int32_t* sums
+) {
+    static_assert(L2_SIZE == 16, "one group updates two 8-lane accumulators");
+    static_assert(L1_SIZE % 128 == 0, "whole groups of 128 features");
+
+    constexpr int HALF = L1_SIZE / 2;
+    alignas(32) uint32_t act4[L1_SIZE / 4];
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i qa = _mm256_set1_epi16(255);
+
+    for (int perspective = 0; perspective < 2; ++perspective) {
+        const int16_t* acc = perspective ? them : us;
+        for (int group = 0; group < HALF / 128; ++group) {
+            for (int v = 0; v < 8; ++v) {
+                const int i = group * 128 + v * 16;
+                const __m256i a = _mm256_min_epi16(_mm256_max_epi16(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i)), zero), qa);
+                const __m256i b = _mm256_min_epi16(_mm256_max_epi16(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(acc + HALF + i)), zero), qa);
+                const __m256i p = _mm256_srli_epi16(_mm256_mullo_epi16(a, b), QP_SHIFT);
+                const __m256i packed = _mm256_permute4x64_epi64(
+                    _mm256_packus_epi16(p, zero), _MM_SHUFFLE(0, 0, 2, 0));
+                _mm_store_si128(
+                    reinterpret_cast<__m128i*>(act4 + (perspective * HALF + i) / 4),
+                    _mm256_castsi256_si128(packed));
+            }
+        }
+    }
+
+    __m256i a00 = zero, a01 = zero, a10 = zero, a11 = zero;
+    __m256i a20 = zero, a21 = zero, a30 = zero, a31 = zero;
+    for (int k = 0; k < L1_SIZE / 4; k += 4) {
+        const __m256i x0 = _mm256_set1_epi32(static_cast<int32_t>(act4[k + 0]));
+        const __m256i x1 = _mm256_set1_epi32(static_cast<int32_t>(act4[k + 1]));
+        const __m256i x2 = _mm256_set1_epi32(static_cast<int32_t>(act4[k + 2]));
+        const __m256i x3 = _mm256_set1_epi32(static_cast<int32_t>(act4[k + 3]));
+        const __m256i* w0 = reinterpret_cast<const __m256i*>(w_quads[k + 0]);
+        const __m256i* w1 = reinterpret_cast<const __m256i*>(w_quads[k + 1]);
+        const __m256i* w2 = reinterpret_cast<const __m256i*>(w_quads[k + 2]);
+        const __m256i* w3 = reinterpret_cast<const __m256i*>(w_quads[k + 3]);
+        a00 = vec_dpbusd_u8_i8(a00, x0, _mm256_load_si256(w0 + 0));
+        a01 = vec_dpbusd_u8_i8(a01, x0, _mm256_load_si256(w0 + 1));
+        a10 = vec_dpbusd_u8_i8(a10, x1, _mm256_load_si256(w1 + 0));
+        a11 = vec_dpbusd_u8_i8(a11, x1, _mm256_load_si256(w1 + 1));
+        a20 = vec_dpbusd_u8_i8(a20, x2, _mm256_load_si256(w2 + 0));
+        a21 = vec_dpbusd_u8_i8(a21, x2, _mm256_load_si256(w2 + 1));
+        a30 = vec_dpbusd_u8_i8(a30, x3, _mm256_load_si256(w3 + 0));
+        a31 = vec_dpbusd_u8_i8(a31, x3, _mm256_load_si256(w3 + 1));
+    }
+
+    const __m256i s0 = _mm256_add_epi32(
+        _mm256_add_epi32(a00, a10), _mm256_add_epi32(a20, a30));
+    const __m256i s1 = _mm256_add_epi32(
+        _mm256_add_epi32(a01, a11), _mm256_add_epi32(a21, a31));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(sums), s0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(sums + 8), s1);
+}
+#endif
+
+// Second dense layer with SCReLU folded into the weighted sum.
+inline void l2_screlu_avx2(const int32_t* x, const int64_t (*w_by_input)[L3_SIZE], int64_t* out, int32_t cap) {
     static_assert(L3_SIZE == 32, "eight 4-lane int64 accumulators");
+    static_assert(int64_t(QP) * QB * QP * QB <= INT32_MAX, "SCReLU square must fit a signed 32-bit lane");
+
     __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0, a4 = a0, a5 = a0, a6 = a0, a7 = a0;
     for (int i = 0; i < L2_SIZE; ++i) {
-        const __m256i xi = _mm256_set1_epi32(x[i]);
+        const int32_t clipped = std::clamp(x[i], 0, cap);
+        const __m256i xi = _mm256_set1_epi32(clipped * clipped);
         const __m256i* wi = reinterpret_cast<const __m256i*>(w_by_input[i]);
         a0 = _mm256_add_epi64(a0, _mm256_mul_epi32(xi, _mm256_load_si256(wi + 0)));
         a1 = _mm256_add_epi64(a1, _mm256_mul_epi32(xi, _mm256_load_si256(wi + 1)));

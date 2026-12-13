@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <set>
 #include <string>
+#include <cstring>
 
 // Bullet writes affine weights in column-major order for a matrix shaped
 // [output_size, input_size]. In the trainer that means the flattened stream is
@@ -43,95 +44,49 @@ bool NNUE::load(const uint8_t* data, size_t size) {
 
     constexpr size_t small_head_weights_size_i8 =
         NUM_OUTPUT_BUCKETS * 2 * L1_SIZE * sizeof(int8_t);
-
-    constexpr size_t small_head_weights_size_i16 =
-        NUM_OUTPUT_BUCKETS * 2 * L1_SIZE * sizeof(int16_t);
-
-    constexpr size_t small_head_bias_size_i8 =
-        NUM_OUTPUT_BUCKETS * sizeof(int32_t);
-
-    constexpr size_t small_head_bias_size_i16 =
-        NUM_OUTPUT_BUCKETS * sizeof(int16_t);
-
-    constexpr size_t tensor_base_size =
+    constexpr size_t expected =
         sizeof(l0w) +
-        sizeof(l0b);
-
-    constexpr size_t expected_i8 =
-        tensor_base_size +
         small_head_weights_size_i8 +
-        small_head_bias_size_i8;
-
-    constexpr size_t expected_i16 =
-        tensor_base_size +
-        small_head_weights_size_i16 +
-        small_head_bias_size_i16;
+        sizeof(l0b) +
+        NUM_OUTPUT_BUCKETS * sizeof(int32_t);
 
     if (data == nullptr) {
         std::cerr << "NNUE: embedded network pointer is null\n";
         return false;
     }
 
-    const bool legacy_i16 =
-        size >= expected_i16 &&
-        size < expected_i16 + 64;
-
-    const bool current_i8 =
-        size >= expected_i8 &&
-        size < expected_i8 + 64;
-
-    if (!legacy_i16 && !current_i8) {
-        std::cerr << "NNUE: embedded network size invalid: "
-                  << size
-                  << " bytes, expected "
-                  << expected_i8
-                  << " (int8 head) or "
-                  << expected_i16
-                  << " (legacy int16 head), each padded to 64 bytes\n";
+    constexpr uint8_t small_magic[] = {'T', 'H', 'S', '1'};
+    if (size < sizeof(small_magic)
+        || std::memcmp(data, small_magic, sizeof(small_magic)) != 0) {
+        std::cerr << "NNUE: small-net file must begin with THS1\n";
         return false;
     }
 
-    const uint8_t* p = data;
+    const size_t payload_size = size - sizeof(small_magic);
+    if (payload_size < expected || payload_size >= expected + 64) {
+        std::cerr << "NNUE: embedded network size invalid: "
+                  << payload_size
+                  << " bytes, expected " << expected
+                  << " tensor bytes plus at most 63 padding bytes\n";
+        return false;
+    }
 
-    // L0 (input-major column reader)
+    const uint8_t* p = data + sizeof(small_magic);
+
     decode_bullet_l0w(p, l0w);
     p += sizeof(l0w);
 
     std::memcpy(l0b, p, sizeof(l0b));
     p += sizeof(l0b);
 
-    // Output head
-    if (legacy_i16) {
-        std::memcpy(l1w_i16, p, sizeof(l1w_i16));
+    decode_bullet_affine<
+        int8_t,
+        NUM_OUTPUT_BUCKETS,
+        2 * L1_SIZE
+    >(p, &l1w[0][0]);
+    p += small_head_weights_size_i8;
 
-        small_head_format = SmallHeadFormat::I16_HEAD;
-
-        p += small_head_weights_size_i16;
-    }
-    else {
-        decode_bullet_affine<
-            int8_t,
-            NUM_OUTPUT_BUCKETS,
-            2 * L1_SIZE
-        >(p, &l1w[0][0]);
-
-        small_head_format = SmallHeadFormat::I8_HEAD;
-
-        p += small_head_weights_size_i8;
-    }
-
-    // Biases
-    if (legacy_i16) {
-        int16_t biases[NUM_OUTPUT_BUCKETS];
-
-        std::memcpy(biases, p, sizeof(biases));
-
-        for (int bucket = 0; bucket < NUM_OUTPUT_BUCKETS; ++bucket)
-            l1b[bucket] = biases[bucket];
-    }
-    else {
-        std::memcpy(l1b, p, sizeof(l1b));
-    }
+    std::memcpy(l1b, p, sizeof(l1b));
 
     return true;
 }
@@ -149,14 +104,32 @@ bool NNUE::load(const uint8_t* data, size_t size) {
         sizeof(l3w) +
         sizeof(l3b);
 
-    if (data == nullptr || size < expected) {
-        std::cerr << "NNUE: embedded network too small: "
-                  << size << " bytes, expected at least "
-                  << expected << "\n";
+    if (data == nullptr) {
+        std::cerr << "NNUE: embedded network pointer is null\n";
         return false;
     }
 
-    const uint8_t* p = data;
+    constexpr uint8_t legacy_magic[] = {'T', 'H', 'L', '1'};
+    constexpr uint8_t qp_shift_magic[] = {'T', 'H', 'Q', '1'};
+    const bool has_qp_shift_header = size >= sizeof(qp_shift_magic)
+        && std::memcmp(data, qp_shift_magic, sizeof(qp_shift_magic)) == 0;
+    const bool has_legacy_header = size >= sizeof(legacy_magic)
+        && std::memcmp(data, legacy_magic, sizeof(legacy_magic)) == 0;
+    if (!has_qp_shift_header && !has_legacy_header) {
+        std::cerr << "NNUE: big-net file must begin with THL1 or THQ1\n";
+        return false;
+    }
+
+    const uint8_t* p = data + sizeof(legacy_magic);
+    const size_t payload_size = size - sizeof(legacy_magic);
+    if (payload_size < expected || payload_size >= expected + 64) {
+        std::cerr << "NNUE: big-net payload size invalid: "
+                  << payload_size << " bytes, expected " << expected
+                  << " tensor bytes plus at most 63 padding bytes\n";
+        return false;
+    }
+    qp_shift_format = has_qp_shift_header;
+    feature_transformer_qa = qp_shift_format ? QA : LEGACY_QA;
 
     // L0 (input-major column reader)
     decode_bullet_l0w(p, l0w);
@@ -214,6 +187,18 @@ void NNUE::build_inference_layouts() {
                 l1w_pairs[b][k][2 * o + 1] = l1w[b * L2_SIZE + o][2 * k + 1];
             }
         }
+
+#if defined(__AVXVNNI__)
+        for (int k = 0; k < L1_SIZE / 4; ++k) {
+            for (int o = 0; o < L2_SIZE; ++o) {
+                const int8_t* w = l1w[b * L2_SIZE + o] + 4 * k;
+                l1w_quads[b][k][o][0] = w[0];
+                l1w_quads[b][k][o][1] = w[1];
+                l1w_quads[b][k][o][2] = w[2];
+                l1w_quads[b][k][o][3] = w[3];
+            }
+        }
+#endif
 
         for (int i = 0; i < L2_SIZE; i++) {
             for (int o = 0; o < L3_SIZE; o++) 
@@ -377,16 +362,9 @@ int NNUE::eval_screlu(const AccumulatorStack& stack, bool is_white_move, U64 occ
     const int bucket = output_bucket(occ);
     int64_t sum = 0;
 
-    if (small_head_format == SmallHeadFormat::I16_HEAD) {
-        for (int i = 0; i < L1_SIZE; ++i) {
-            sum += screlu<int64_t>(us[i], QA) * l1w_i16[bucket][i];
-            sum += screlu<int64_t>(them[i], QA) * l1w_i16[bucket][L1_SIZE + i];
-        }
-    } else {
-        for (int i = 0; i < L1_SIZE; ++i) {
-            sum += screlu<int64_t>(us[i], QA) * l1w[bucket][i];
-            sum += screlu<int64_t>(them[i], QA) * l1w[bucket][L1_SIZE + i];
-        }
+    for (int i = 0; i < L1_SIZE; ++i) {
+        sum += screlu<int64_t>(us[i], QA) * l1w[bucket][i];
+        sum += screlu<int64_t>(them[i], QA) * l1w[bucket][L1_SIZE + i];
     }
 
     sum /= (int64_t)(QA);
@@ -401,19 +379,13 @@ int NNUE::eval_screlu_simd(const AccumulatorStack& stack, bool is_white_move, U6
     const auto* them = is_white_move ? stack.black().vals : stack.white().vals;
     const int bucket = output_bucket(occ);
 
-    /*
-    const int64_t sum = small_head_format == SmallHeadFormat::I16_HEAD
-        ? dot_screlu_i16(us, l1w_i16[bucket], QA)
-            + dot_screlu_i16(them, l1w_i16[bucket] + L1_SIZE, QA)
-        : dot_screlu_i8(us, l1w[bucket], QA)
-            + dot_screlu_i8(them, l1w[bucket] + L1_SIZE, QA);
-    */
-
-    const int64_t sum = small_head_format == SmallHeadFormat::I16_HEAD
-        ? dot_screlu_fused_avx2(us, l1w_i16[bucket])
-            + dot_screlu_fused_avx2(them, l1w_i16[bucket] + L1_SIZE)
-        : dot_screlu_fused_avx2(us, l1w[bucket])
-            + dot_screlu_fused_avx2(them, l1w[bucket] + L1_SIZE);
+#if defined(__AVXVNNI__)
+    const int64_t sum = dot_screlu_fused_avxvnni(us, l1w[bucket])
+        + dot_screlu_fused_avxvnni(them, l1w[bucket] + L1_SIZE);
+#else
+    const int64_t sum = dot_screlu_fused_avx2(us, l1w[bucket])
+        + dot_screlu_fused_avx2(them, l1w[bucket] + L1_SIZE);
+#endif
     
     // equivalent to the explicit ordering above
     return static_cast<int>(
@@ -456,17 +428,21 @@ int NNUE::evaluate(const AccumulatorStack& stack, bool is_white_move, U64 occ) c
 
         // activate + pairwise multiply (+ concat)
         for (int i = 0; i < L1_SIZE; i++) {
-            stm_activated[i] = crelu<int32_t>(us->vals[i], QA);
-            ntm_activated[i] = crelu<int32_t>(them->vals[i], QA);
+            stm_activated[i] = crelu<int32_t>(us->vals[i], feature_transformer_qa);
+            ntm_activated[i] = crelu<int32_t>(them->vals[i], feature_transformer_qa);
         }
-        pairwise_mul(stm_activated, ntm_activated, l1_pair_mul);
+        if (qp_shift_format)
+            pairwise_mul_qp_shift(stm_activated, ntm_activated, l1_pair_mul);
+        else
+            pairwise_mul(stm_activated, ntm_activated, l1_pair_mul);
         
         // feed forward to L2 activation (weight multiply, do not activate)
         for (int i = 0; i < L1_SIZE; i++) 
             sum += (int64_t)l1_pair_mul[i] * (int64_t)w[i];
 
         // dequantize, add bias, load to output vector
-        sum /= (int64_t)QA;
+        if (!qp_shift_format)
+            sum /= LEGACY_QA;
         sum += bias;
         l2_in[o] = (int32_t)sum;
     }
@@ -476,7 +452,7 @@ int NNUE::evaluate(const AccumulatorStack& stack, bool is_white_move, U64 occ) c
     // activate (in place)
     // do before to prevent redundant re-computes
     for (int i = 0; i < L2_SIZE; i++)
-        l2_in[i] = screlu(l2_in[i], QA*QB);
+        l2_in[i] = screlu(l2_in[i], QP * QB);
 
     // weight loop
     for (int o = 0; o < L3_SIZE; o++) {
@@ -489,7 +465,7 @@ int NNUE::evaluate(const AccumulatorStack& stack, bool is_white_move, U64 occ) c
             sum += (int64_t)l2_in[i] * (int64_t)w[i];
 
         // dequantize, bias, and load
-        sum /= (int64_t)(QA * QB); 
+        sum /= (int64_t)(QP * QB);
         sum += bias; 
         l3_in[o] = sum;
     }
@@ -498,7 +474,7 @@ int NNUE::evaluate(const AccumulatorStack& stack, bool is_white_move, U64 occ) c
 
     // activate
     for (int i = 0; i < L3_SIZE; i++)
-        l3_in[i] = screlu(l3_in[i], (int64_t)(QA*QB*QC));
+        l3_in[i] = screlu(l3_in[i], (int64_t)(QP * QB * QC));
 
     // weight loop
     int64_t out64 = 0;
@@ -506,10 +482,10 @@ int NNUE::evaluate(const AccumulatorStack& stack, bool is_white_move, U64 occ) c
         out64 += (int64_t)l3_in[i] * (int64_t)l3w[bucket][i];
 
     // dequantize, bias, and output
-    out64 /= (int64_t)(QA * QB * QC); // (QA*QB*QC)*(QA*QB*QC)*QC -. QA*QB*QC*QC
+    out64 /= (int64_t)(QP * QB * QC); // (QP*QB*QC)*(QP*QB*QC)*QC -> QP*QB*QC*QC
     out64 += l3b[bucket];
     out64 *= SCALE;
-    out64 /= (int64_t)(QA * QB * QC * QC);
+    out64 /= (int64_t)(QP * QB * QC * QC);
 
     return static_cast<int>(out64);
 }
@@ -532,34 +508,57 @@ int NNUE::eval_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) 
     const int bucket = output_bucket(occ);
 
     alignas(32) int32_t l2_in[L2_SIZE];
-    alignas(32) int32_t l2_act[L2_SIZE];
     alignas(32) int32_t l3_in[L3_SIZE];
 
 #if defined(__AVX2__) // bignet avx2 only
 
-    // ===== L1: accumulator -. hidden 1 (CReLU, pairwise multiply, sparse affine) =====
+    // ===== L1: accumulator -. hidden 1 (CReLU, pairwise multiply, affine) =====
     alignas(32) int32_t l1_sums[L2_SIZE];
-    l1_sparse_avx2(us->vals, them->vals, l1w_pairs[bucket], l1_sums);
+#if defined(__AVXVNNI__)
+    if (qp_shift_format) {
+        l1_dense_avxvnni(us->vals, them->vals, l1w_quads[bucket], l1_sums);
+    } else {
+        l1_sparse_avx2(
+            us->vals,
+            them->vals,
+            l1w_pairs[bucket],
+            l1_sums,
+            feature_transformer_qa,
+            qp_shift_format
+        );
+    }
+#else
+    l1_sparse_avx2(
+        us->vals,
+        them->vals,
+        l1w_pairs[bucket],
+        l1_sums,
+        feature_transformer_qa,
+        qp_shift_format
+    );
+#endif // l1_pass
+    // weight affine
     for (int o = 0; o < L2_SIZE; o++) {
         int64_t sum = l1_sums[o];
-        sum /= QA; // (QA*QA)*QB -. QA*QB
+        if (!qp_shift_format)
+            sum /= LEGACY_QA; // (LEGACY_QA*LEGACY_QA)*QB -> LEGACY_QA*QB
         sum += l1b[bucket * L2_SIZE + o];
         l2_in[o] = static_cast<int32_t>(sum);
     }
 
     // ===== L2: hidden 1 -. hidden 2 (SCReLU, dense affine) =====
-    activate_screlu32(l2_in, l2_act, L2_SIZE, QA*QB);
     alignas(32) int64_t l2_sums[L3_SIZE];
-    l2_avx2(l2_act, l2w_by_input[bucket], l2_sums);
+    l2_screlu_avx2(l2_in, l2w_by_input[bucket], l2_sums, QP * QB);
+    // weight affine
     for (int o = 0; o < L3_SIZE; o++) {
         int64_t sum = l2_sums[o];
-        sum /= (QA * QB); // (QA*QB)*(QA*QB)*QC -. QA*QB*QC
+        sum /= (QP * QB); // (QP*QB)*(QP*QB)*QC -> QP*QB*QC
         sum += l2b[bucket * L3_SIZE + o];
         l3_in[o] = static_cast<int32_t>(sum);
     }
 
     // ===== L3: hidden 2 -. output (SCReLU fused into the affine transform / dot product) =====
-    int64_t out = l3_screlu_avx2(l3_in, l3w_i32[bucket], QA*QB*QC);
+    int64_t out = l3_screlu_avx2(l3_in, l3w_i32[bucket], QP * QB * QC);
 #else
 
     alignas(32) int16_t us_act[L1_SIZE];
@@ -572,11 +571,14 @@ int NNUE::eval_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) 
     // activate accumulator values
     // Crelu instead of SCrelu since pairwise mult gives us non-linearity
     //    and scale of (QA*QA)*(QA*QA) is huge
-    activate_crelu(us->vals, us_act, L1_SIZE, QA);
-    activate_crelu(them->vals, them_act, L1_SIZE, QA);
+    activate_crelu(us->vals, us_act, L1_SIZE, feature_transformer_qa);
+    activate_crelu(them->vals, them_act, L1_SIZE, feature_transformer_qa);
 
     // pairwise multiply + concat
-    pairwise_mul_simd(us_act, them_act, l1_out);
+    if (qp_shift_format)
+        pairwise_mul_qp_shift_simd(us_act, them_act, l1_out);
+    else
+        pairwise_mul_simd(us_act, them_act, l1_out);
 
     // First-layer products and sums fit int16 and int32 respectively.
     for (int o = 0; o < L2_SIZE; o++) {
@@ -586,24 +588,22 @@ int NNUE::eval_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) 
         // create layer nodes (pre-activation)
         int64_t sum = dot_pairwise_i16_i8(l1_out, w);
 
-        sum /= QA; // (QA*QA)*QB -. QA*QB
+        if (!qp_shift_format)
+            sum /= LEGACY_QA; // (LEGACY_QA*LEGACY_QA)*QB -> LEGACY_QA*QB
         sum += bias;
         l2_in[o] = static_cast<int32_t>(sum);
     }
 
     // ===== L2: hidden 1 -. hidden 2 =====
 
-    // activate
-    activate_screlu32(l2_in, l2_act, L2_SIZE, QA*QB);
-
-    // weight transform
+    // Fused SCReLU and weight transform
+    alignas(32) int64_t l2_sums[L3_SIZE];
+    l2_screlu_simd(l2_in, l2w_by_input[bucket], l2_sums, QP * QB);
     for (int o = 0; o < L3_SIZE; o++) {
-        const int8_t* w = l2w[bucket * L3_SIZE + o];
         const int32_t bias = l2b[bucket * L3_SIZE + o];
-        
-        int64_t sum = dot_i32_i8_widen(l2_act, w, L2_SIZE);
+        int64_t sum = l2_sums[o];
 
-        sum /= (QA * QB); // (QA*QB)*(QA*QB)*QC -. QA*QB*QC
+        sum /= (QP * QB); // (QP*QB)*(QP*QB)*QC -> QP*QB*QC
         sum += bias;
         l3_in[o] = (int32_t)sum; 
     }
@@ -611,16 +611,16 @@ int NNUE::eval_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) 
     // ===== L3: hidden 2 -. output =====
 
     // activate
-    activate_screlu64(l3_in, l3_act, L3_SIZE, QA*QB*QC);
+    activate_screlu64(l3_in, l3_act, L3_SIZE, QP * QB * QC);
 
     // weight transform 
     int64_t out = (int64_t)dot_i64_i8(l3_act, l3w[bucket], L3_SIZE);
 #endif
 
-    out /= (int64_t)(QA * QB * QC); // (QA*QB*QC)*(QA*QB*QC)*QC -. QA*QB*QC*QC
+    out /= (int64_t)(QP * QB * QC); // (QP*QB*QC)*(QP*QB*QC)*QC -> QP*QB*QC*QC
     out += (int64_t)l3b[bucket];
     out *= SCALE;
-    out /= (int64_t)(QA * QB * QC * QC);
+    out /= (int64_t)(QP * QB * QC * QC);
 
     return (int)out;
 }

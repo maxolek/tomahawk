@@ -79,6 +79,22 @@ inline void pairwise_mul(
     }
 }
 
+#ifndef SMALL_NET
+inline void pairwise_mul_qp_shift(
+    const int32_t* stm,
+    const int32_t* ntm,
+    int32_t* result
+) {
+    constexpr int HALF = L1_SIZE / 2;
+
+    for (int i = 0; i < HALF; ++i) {
+        result[i] = (stm[i] * stm[i + HALF]) >> QP_SHIFT;
+        result[i + HALF] = (ntm[i] * ntm[i + HALF]) >> QP_SHIFT;
+    }
+}
+
+#endif
+
 
 // ============================================================
 // Helper functions

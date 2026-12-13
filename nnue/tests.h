@@ -32,6 +32,33 @@ void Engine::nnueEvalTest() {
 }
 
 void Engine::nnueSIMDTest() {
+    int errors = 0;
+
+#if defined(SMALL_NET) && defined(__AVXVNNI__)
+    alignas(32) int16_t values[L1_SIZE];
+    alignas(32) int8_t weights[L1_SIZE];
+    constexpr int16_t activation_cases[] = {
+        -32768, -1, 0, 1, 127, 254, 255, 256, 32767
+    };
+    for (int i = 0; i < L1_SIZE; ++i) {
+        values[i] = activation_cases[i % 9];
+        weights[i] = static_cast<int8_t>((i * 37) % 256 - 128);
+    }
+
+    int64_t expected = 0;
+    for (int i = 0; i < L1_SIZE; ++i)
+        expected += screlu<int64_t>(values[i], QA) * weights[i];
+
+    const int64_t avx2_sum = dot_screlu_fused_avx2(values, weights);
+    const int64_t vnni_sum = dot_screlu_fused_avxvnni(values, weights);
+    if (avx2_sum != expected || vnni_sum != expected) {
+        ++errors;
+        std::cerr << "Small-net SCReLU dot mismatch: scalar=" << expected
+                  << " avx2=" << avx2_sum << " avxvnni=" << vnni_sum << "\n";
+    } else
+        std::cout << "Small-net SCReLU AVX2/AVX-VNNI exactness: passed\n";
+#endif
+
     std::ifstream file("../san-jacinto/bin/test_positions/perft.epd");
 
     if (!file) {
@@ -41,7 +68,156 @@ void Engine::nnueSIMDTest() {
 
     std::string line;
     int position = 0;
-    int errors = 0;
+
+#ifndef SMALL_NET
+    alignas(32) int16_t stm[L1_SIZE], ntm[L1_SIZE];
+    int32_t scalar_pairs[L1_SIZE], simd_pairs[L1_SIZE];
+    for (int i = 0; i < L1_SIZE; ++i) {
+        stm[i] = static_cast<int16_t>(i % 256);
+        ntm[i] = static_cast<int16_t>(255 - i % 256);
+    }
+    stm[0] = stm[L1_SIZE / 2] = 255;
+    ntm[0] = ntm[L1_SIZE / 2] = 255;
+    for (int i = 0; i < L1_SIZE / 2; ++i) {
+        scalar_pairs[i] =
+            (static_cast<int32_t>(stm[i]) * stm[i + L1_SIZE / 2]) >> QP_SHIFT;
+        scalar_pairs[i + L1_SIZE / 2] =
+            (static_cast<int32_t>(ntm[i]) * ntm[i + L1_SIZE / 2]) >> QP_SHIFT;
+    }
+    pairwise_mul_qp_shift_simd(stm, ntm, simd_pairs);
+    if (scalar_pairs[0] != QP) {
+        ++errors;
+        std::cerr << "QP-shift scale mismatch: expected " << QP
+                  << ", got " << scalar_pairs[0] << "\n";
+    }
+    for (int i = 0; i < L1_SIZE; ++i) {
+        if (scalar_pairs[i] != simd_pairs[i]) {
+            ++errors;
+            std::cerr << "QP-shift pairwise SIMD mismatch @" << i
+                      << " scalar=" << scalar_pairs[i]
+                      << " simd=" << simd_pairs[i] << "\n";
+        }
+    }
+
+#if defined(__AVX2__)
+    alignas(32) int16_t l1_us[L1_SIZE], l1_them[L1_SIZE];
+    alignas(64) int16_t l1_weights[L1_SIZE / 2][2 * L2_SIZE];
+    alignas(32) int32_t l1_sums[L2_SIZE];
+#if defined(__AVXVNNI__)
+    alignas(64) int8_t l1_quads[L1_SIZE / 4][L2_SIZE][4];
+    alignas(32) int32_t l1_vnni_sums[L2_SIZE];
+#endif
+    for (int i = 0; i < L1_SIZE; ++i) {
+        l1_us[i] = static_cast<int16_t>((i * 37) % 401 - 80);
+        l1_them[i] = static_cast<int16_t>((i * 53) % 401 - 80);
+    }
+    for (int k = 0; k < L1_SIZE / 2; ++k)
+        for (int o = 0; o < 2 * L2_SIZE; ++o)
+            l1_weights[k][o] = static_cast<int16_t>((k * 17 + o * 29) % 256 - 128);
+
+#if defined(__AVXVNNI__)
+    for (int k = 0; k < L1_SIZE / 4; ++k) {
+        for (int o = 0; o < L2_SIZE; ++o) {
+            l1_quads[k][o][0] = static_cast<int8_t>(l1_weights[2 * k][2 * o]);
+            l1_quads[k][o][1] = static_cast<int8_t>(l1_weights[2 * k][2 * o + 1]);
+            l1_quads[k][o][2] = static_cast<int8_t>(l1_weights[2 * k + 1][2 * o]);
+            l1_quads[k][o][3] = static_cast<int8_t>(l1_weights[2 * k + 1][2 * o + 1]);
+        }
+    }
+#endif
+
+    for (bool qp_shift : {false, true}) {
+        const int16_t feature_qa = qp_shift ? QA : LEGACY_QA;
+        l1_sparse_avx2(
+            l1_us, l1_them, l1_weights, l1_sums, feature_qa, qp_shift
+        );
+
+#if defined(__AVXVNNI__)
+        if (qp_shift) {
+            l1_dense_avxvnni(l1_us, l1_them, l1_quads, l1_vnni_sums);
+        }
+#endif
+
+        for (int o = 0; o < L2_SIZE; ++o) {
+            int64_t expected = 0;
+            for (int perspective = 0; perspective < 2; ++perspective) {
+                const int16_t* acc = perspective ? l1_them : l1_us;
+                const int pair_base = perspective * (L1_SIZE / 4);
+                for (int pair = 0; pair < L1_SIZE / 4; ++pair) {
+                    const int i = pair * 2;
+                    const int32_t p0 =
+                        std::clamp<int32_t>(acc[i], 0, feature_qa)
+                        * std::clamp<int32_t>(acc[i + L1_SIZE / 2], 0, feature_qa);
+                    const int32_t p1 =
+                        std::clamp<int32_t>(acc[i + 1], 0, feature_qa)
+                        * std::clamp<int32_t>(acc[i + 1 + L1_SIZE / 2], 0, feature_qa);
+                    expected += (qp_shift ? p0 >> QP_SHIFT : p0)
+                        * l1_weights[pair_base + pair][2 * o];
+                    expected += (qp_shift ? p1 >> QP_SHIFT : p1)
+                        * l1_weights[pair_base + pair][2 * o + 1];
+                }
+            }
+            if (expected != l1_sums[o]) {
+                ++errors;
+                std::cerr << "L1 dot SIMD mismatch @" << o
+                          << " scalar=" << expected
+                          << " simd=" << l1_sums[o]
+                          << " qp_shift=" << qp_shift << "\n";
+            }
+#if defined(__AVXVNNI__)
+            if (qp_shift && expected != l1_vnni_sums[o]) {
+                ++errors;
+                std::cerr << "L1 dot AVX-VNNI mismatch @" << o
+                          << " scalar=" << expected
+                          << " vnni=" << l1_vnni_sums[o] << "\n";
+            }
+#endif
+        }
+    }
+#endif
+
+    alignas(64) int64_t l2_weights[L2_SIZE][L3_SIZE];
+    alignas(32) int32_t l2_inputs[L2_SIZE];
+    alignas(32) int64_t l2_expected[L3_SIZE];
+    alignas(32) int64_t l2_simd[L3_SIZE];
+    for (int i = 0; i < L2_SIZE; ++i) {
+        l2_inputs[i] = (i % 3 == 0) ? -17
+            : (i % 3 == 1) ? QP * QB + i
+            : i * 129 - 300;
+        for (int o = 0; o < L3_SIZE; ++o)
+            l2_weights[i][o] = (i * 37 + o * 13) % 255 - 127;
+    }
+
+    for (int o = 0; o < L3_SIZE; ++o) {
+        int64_t sum = 0;
+        for (int i = 0; i < L2_SIZE; ++i) {
+            const int32_t clipped = std::clamp(l2_inputs[i], 0, QP * QB);
+            sum += int64_t(clipped) * clipped * l2_weights[i][o];
+        }
+        l2_expected[o] = sum;
+    }
+    l2_screlu_simd(l2_inputs, l2_weights, l2_simd, QP * QB);
+    for (int o = 0; o < L3_SIZE; ++o) {
+        if (l2_expected[o] != l2_simd[o]) {
+            ++errors;
+            std::cerr << "Fused generic L2 mismatch @" << o
+                      << " scalar=" << l2_expected[o]
+                      << " simd=" << l2_simd[o] << "\n";
+        }
+    }
+
+#if defined(__AVX2__)
+    l2_screlu_avx2(l2_inputs, l2_weights, l2_simd, QP * QB);
+    for (int o = 0; o < L3_SIZE; ++o) {
+        if (l2_expected[o] != l2_simd[o]) {
+            ++errors;
+            std::cerr << "Fused AVX2 L2 mismatch @" << o
+                      << " scalar=" << l2_expected[o]
+                      << " simd=" << l2_simd[o] << "\n";
+        }
+    }
+#endif
+#endif
 
     while (std::getline(file, line)) {
         if (line.empty())
@@ -101,11 +277,11 @@ void NNUE::debug_simd(const Board& b) {
     int32_t stm_act_s[L1_SIZE], ntm_act_s[L1_SIZE];
     alignas(32) int16_t stm_act_v[L1_SIZE], ntm_act_v[L1_SIZE];
     for (int i = 0; i < L1_SIZE; i++) {
-        stm_act_s[i] = crelu<int32_t>(us->vals[i], QA);
-        ntm_act_s[i] = crelu<int32_t>(them->vals[i], QA);
+        stm_act_s[i] = crelu<int32_t>(us->vals[i], feature_transformer_qa);
+        ntm_act_s[i] = crelu<int32_t>(them->vals[i], feature_transformer_qa);
     }
-    activate_crelu(us->vals,   stm_act_v, L1_SIZE, QA);
-    activate_crelu(them->vals, ntm_act_v, L1_SIZE, QA);
+    activate_crelu(us->vals,   stm_act_v, L1_SIZE, feature_transformer_qa);
+    activate_crelu(them->vals, ntm_act_v, L1_SIZE, feature_transformer_qa);
 
     int mm_act1 = 0;
     for (int i = 0; i < L1_SIZE; i++) {
@@ -124,8 +300,13 @@ void NNUE::debug_simd(const Board& b) {
     // ============================================================
     int32_t l1_pair_s[L1_SIZE];
     alignas(32) int32_t l1_pair_v[L1_SIZE];
-    pairwise_mul(stm_act_s, ntm_act_s, l1_pair_s);
-    pairwise_mul_simd(stm_act_v, ntm_act_v, l1_pair_v);
+    if (qp_shift_format) {
+        pairwise_mul_qp_shift(stm_act_s, ntm_act_s, l1_pair_s);
+        pairwise_mul_qp_shift_simd(stm_act_v, ntm_act_v, l1_pair_v);
+    } else {
+        pairwise_mul(stm_act_s, ntm_act_s, l1_pair_s);
+        pairwise_mul_simd(stm_act_v, ntm_act_v, l1_pair_v);
+    }
 
     int mm_pair = 0;
     for (int i = 0; i < L1_SIZE; i++) {
@@ -149,12 +330,14 @@ void NNUE::debug_simd(const Board& b) {
         int64_t sum_s = 0;
         for (int i = 0; i < L1_SIZE; i++)
             sum_s += (int64_t)l1_pair_s[i] * (int64_t)w[i];
-        sum_s /= (int64_t)QA;
+        if (!qp_shift_format)
+            sum_s /= LEGACY_QA;
         sum_s += bias;
         l2_in_s[o] = (int32_t)sum_s;
 
         int64_t sum_v = dot_i32_i8_widen(l1_pair_v, w, L1_SIZE);
-        sum_v /= QA;
+        if (!qp_shift_format)
+            sum_v /= LEGACY_QA;
         sum_v += bias;
         l2_in_v[o] = (int32_t)sum_v;
     }
@@ -175,8 +358,8 @@ void NNUE::debug_simd(const Board& b) {
     int32_t l2_act_s[L2_SIZE];
     alignas(32) int32_t l2_act_v[L2_SIZE];
     for (int i = 0; i < L2_SIZE; i++)
-        l2_act_s[i] = screlu(l2_in_s[i], QA * QB);
-    activate_screlu32(l2_in_v, l2_act_v, L2_SIZE, QA * QB);
+        l2_act_s[i] = screlu(l2_in_s[i], QP * QB);
+    activate_screlu32(l2_in_v, l2_act_v, L2_SIZE, QP * QB);
 
     int mm_act2 = 0;
     for (int i = 0; i < L2_SIZE; i++) {
@@ -200,12 +383,12 @@ void NNUE::debug_simd(const Board& b) {
         int64_t sum_s = 0;
         for (int i = 0; i < L2_SIZE; i++)
             sum_s += (int64_t)l2_act_s[i] * (int64_t)w[i];
-        sum_s /= (int64_t)(QA * QB);
+        sum_s /= (int64_t)(QP * QB);
         sum_s += bias;
         l3_in_s[o] = sum_s;
 
         int64_t sum_v = dot_i32_i8_widen(l2_act_v, w, L2_SIZE);
-        sum_v /= (QA * QB);
+        sum_v /= (QP * QB);
         sum_v += bias;
         l3_in_v[o] = (int32_t)sum_v;
     }
@@ -226,8 +409,8 @@ void NNUE::debug_simd(const Board& b) {
     int64_t l3_act_s[L3_SIZE];
     alignas(32) int64_t l3_act_v[L3_SIZE];
     for (int i = 0; i < L3_SIZE; i++)
-        l3_act_s[i] = screlu(l3_in_s[i], (int64_t)(QA * QB * QC));
-    activate_screlu64(l3_in_v, l3_act_v, L3_SIZE, QA * QB * QC);
+        l3_act_s[i] = screlu(l3_in_s[i], (int64_t)(QP * QB * QC));
+    activate_screlu64(l3_in_v, l3_act_v, L3_SIZE, QP * QB * QC);
 
     int mm_act3 = 0;
     for (int i = 0; i < L3_SIZE; i++) {
@@ -245,16 +428,16 @@ void NNUE::debug_simd(const Board& b) {
     int64_t out_s = 0;
     for (int i = 0; i < L3_SIZE; i++)
         out_s += (int64_t)l3_act_s[i] * (int64_t)l3w[bucket][i];
-    out_s /= (int64_t)(QA * QB * QC);
+    out_s /= (int64_t)(QP * QB * QC);
     out_s += l3b[bucket];
     out_s *= SCALE;
-    out_s /= (int64_t)(QA * QB * QC * QC);
+    out_s /= (int64_t)(QP * QB * QC * QC);
 
     int64_t out_v = dot_i64_i8(l3_act_v, l3w[bucket], L3_SIZE);
-    out_v /= (int64_t)(QA * QB * QC);
+    out_v /= (int64_t)(QP * QB * QC);
     out_v += (int64_t)l3b[bucket];
     out_v *= SCALE;
-    out_v /= (int64_t)(QA * QB * QC * QC);
+    out_v /= (int64_t)(QP * QB * QC * QC);
 
     std::cerr << "final output: scalar=" << out_s << " simd=" << out_v
                << (out_s != out_v ? "  <-- MISMATCH" : "") << "\n";
@@ -682,8 +865,7 @@ bool NNUE::check_active_features_consistency(const Accumulator& incr,
 // Usage example inside NNUE class:
 // Call after make/unmake move
 void NNUE::debug_check_features_after_move(const Board& b) {
-    NNUE nnue_full;
-    nnue_full.load("../bin/halfka_1024.bin");
+    NNUE nnue_full = *this;
     nnue_full.build_halfka_accumulators(b);
 
     bool stm_correct; bool ntm_correct;

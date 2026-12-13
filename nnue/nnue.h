@@ -2,6 +2,7 @@
 #include <vector>
 #include <cstdint>
 #include <string>
+#include <stdexcept>
 
 #ifdef DEBUG
     #include <unordered_set>
@@ -49,10 +50,7 @@ public:
     
     // ========== L1: 1024 → OUTPUT_BUCKETSx1 ==========
     alignas(VEC_ALIGN) int8_t l1w[NUM_OUTPUT_BUCKETS][2*L1_SIZE];
-    alignas(VEC_ALIGN) int16_t l1w_i16[NUM_OUTPUT_BUCKETS][2*L1_SIZE];
     alignas(VEC_ALIGN) int32_t l1b[NUM_OUTPUT_BUCKETS];
-    enum class SmallHeadFormat : uint8_t { I8_HEAD, I16_HEAD };
-    SmallHeadFormat small_head_format = SmallHeadFormat::I8_HEAD;
 #else
 
     // ----------- BIG NET 1024-16-32 ---------------
@@ -70,10 +68,18 @@ public:
     alignas(VEC_ALIGN) int8_t l3w[NUM_OUTPUT_BUCKETS][L3_SIZE];
     alignas(VEC_ALIGN) int32_t l3b[NUM_OUTPUT_BUCKETS];
 
+    // THQ1 uses modern QA; THL1 selects the legacy feature-transformer scale.
+    bool qp_shift_format = false;
+    int16_t feature_transformer_qa = QA;
+
     // ---- inference layouts derived from the weights above at load time ----
     // L1 by input pair: [bucket][pair k][output o][2] = l1w[o][2k], l1w[o][2k+1],
     // so one broadcast input pair multiplies against all 16 outputs at once.
     alignas(64) int16_t l1w_pairs[NUM_OUTPUT_BUCKETS][L1_SIZE / 2][2 * L2_SIZE];
+#if defined(__AVXVNNI__)
+    // QP-shifted L1: [bucket][four-product group][output][four int8 weights].
+    alignas(64) int8_t l1w_quads[NUM_OUTPUT_BUCKETS][L1_SIZE / 4][L2_SIZE][4];
+#endif
     // L2 by input: [bucket][input][output] sign-extended to 64-bit lanes.
     alignas(64) int64_t l2w_by_input[NUM_OUTPUT_BUCKETS][L2_SIZE][L3_SIZE];
     // L3 widened to 32 bits: [bucket][input].
@@ -83,28 +89,29 @@ public:
 
 
     // constructors 
-    NNUE() { load(g_nnue_data, g_nnue_size); };
+    NNUE() {
+        if (!load(g_nnue_data, g_nnue_size))
+            throw std::runtime_error("Failed to load embedded NNUE");
+    }
 
     // Load quantised network
-    bool load(const uint8_t* data, size_t size);
+    [[nodiscard]] bool load(const uint8_t* data, size_t size);
 
     // Compute final output from accumulators
-    int evaluate(bool is_white_move, U64 occ) { return evaluate(acc_state, is_white_move, occ); }
-    int evaluate(const AccumulatorStack& stack, bool is_white_move, U64 occ) const;
-    int eval_simd(bool is_white_move, U64 occ) { return eval_simd(acc_state, is_white_move, occ); }
-    int eval_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) const;
-    int full_eval(const Board& b);
 #ifdef SMALL_NET
     // Direct SCReLU -> output head for the small network.
     int eval_screlu(const AccumulatorStack& stack, bool is_white_move, U64 occ) const;
-    int eval_screlu(bool is_white_move, U64 occ) const {
-        return eval_screlu(acc_state, is_white_move, occ);
-    }
+    int eval_screlu(bool is_white_move, U64 occ) const { return eval_screlu(acc_state, is_white_move, occ); }
     int eval_screlu_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) const;
-    int eval_screlu_simd(bool is_white_move, U64 occ) const {
-        return eval_screlu_simd(acc_state, is_white_move, occ);
-    }
+    int eval_screlu_simd(bool is_white_move, U64 occ) const { return eval_screlu_simd(acc_state, is_white_move, occ); }
+#else // big net forward pass
+    int evaluate(const AccumulatorStack& stack, bool is_white_move, U64 occ) const;
+    int evaluate(bool is_white_move, U64 occ) { return evaluate(acc_state, is_white_move, occ); }
+    int eval_simd(const AccumulatorStack& stack, bool is_white_move, U64 occ) const;
+    int eval_simd(bool is_white_move, U64 occ) { return eval_simd(acc_state, is_white_move, occ); }
 #endif
+    // build accumulators + evaluate
+    int full_eval(const Board& b);
 
     // Accumulator stack (search). Every push is undone by stack.pop().
     //   move_delta + push_delta: incremental update; the delta is computed from the
