@@ -502,6 +502,7 @@ int Searcher::quiescence(int alpha, int beta, PV& pv, SearchLimits& limits, int 
     //boardallGameMoves.back().PrintMove();
     const bool in_check = board.is_in_check;
     int standPat = in_check ? -MATE_SCORE : evaluate_position();
+    //int updatedPat = apply_correction_history(board, standPat);
     //int standPat = nnue.eval_screlu_simd(board.is_white_move, (board.colorBitboards[0] | board.colorBitboards[1]));
     //int standPat = nnue.evaluate(board.is_white_move, (board.colorBitboards[0] | board.colorBitboards[1]));
     if (!in_check) {
@@ -636,6 +637,7 @@ int Searcher::negamax(int depth, int alpha, int beta, PV& pv,
     // static eval only feeds RFP, NMP, and futility pruning 
     // all of which are disabled in check, so compute after TT cutoff and skip when in check
     const int static_eval = board.is_in_check ? -MATE_SCORE : evaluate_position();
+    //const int updated_eval = apply_correction_history(board, static_eval);
 
     // --- internal iterative deepening ---
     // no usable TT move, PV node, enough depth to bother
@@ -911,6 +913,18 @@ int Searcher::negamax(int depth, int alpha, int beta, PV& pv,
         tt.store(board.zobrist_hash, depth, ply, bestEval, flag, bestMove);
     //}
     //STATS_TT_STORE(depth+ply, ply);
+
+    // --- correction history ---
+    /*
+    if (
+        !in_check // not in-check
+        && (Move::SameMove(bestMove, Move::NullMove()) // no bestMove -OR- bestMove is not a capture
+            || board.getCapturedPiece(bestMove.TargetSquare()) < 0)
+        && !(bestEval >= beta && bestEval <= static_eval) // not (lowerBound score and below static_eval)
+        && !(bestEval <= alpha && bestEval >= static_eval) // not (upperBound score and above static_eval)
+    )
+        update_correction_history(board, static_eval, bestEval, depth);
+    */
 
     return bestEval;
 }
@@ -1204,6 +1218,73 @@ int Searcher::R_lmr(int depth, int move_order) {
     int reduction = static_cast<int>(params.R_LMR_CONST + (log_depth * log_order) / params.R_LMR_DENOM);
     
     return std::min(reduction, depth-2);
+}
+
+// --------------------------------
+//  Correction Histories
+// --------------------------------
+
+void Searcher::update_correction_history(const Board& b, int static_eval, int search_eval, const int depth) {
+    int pawn_hash       = correction_pawn_hash(b);
+    //int minor_hash      = correction_minor_hash(b);
+    //int major_hash      = correction_major_hash(b);
+    //int w_nonpawn_hash  = correction_nonpawn_hash(b, 0);
+    //int b_nonpawn_hash  = correction_nonpawn_hash(b, 1);
+    
+    // history gravity
+    const int bonus = std::clamp((search_eval - static_eval) * depth/8,
+                                -CORRECTION_HISTORY_LIMIT/4, CORRECTION_HISTORY_LIMIT/4);
+    //const int piece_weight = 144; // stockfish values (major copied from minor)
+    //const int nonpawn_weight = 179;
+    /* exponential moving average
+        // update
+        const int scaled_diff = (search_eval - static_eval) * CORRECTION_HISTORY_GRAIN;
+        const int new_weight = std::min(depth*depth + 2*depth + 1, 128);
+
+        entry = (entry*(CORRECTION_HISTORY_LIMIT - new_weight) + scaled_diff*new_weight) / CORRECTION_HISTORY_LIMIT;
+        entry =  std::clamp(entry, -CORRECTION_HISTORY_LIMIT, CORRECTION_HISTORY_LIMIT);
+        
+        // apply
+        const int16_t entry = table[b.move_color][correction_pawn_hash(b)];
+        return std::clamp(static_eval + entry / CORRECTION_HISTORY_GRAIN, -MATE_SCORE+1, MATE_SCORE-1);
+    */
+
+    int16_t& pawn_entry = pawnCorrectionHistory[b.move_color][pawn_hash];
+    //int16_t& minor_entry = minorCorrectionHistory[b.move_color][minor_hash];
+    //int16_t& major_entry = majorCorrectionHistory[b.move_color][major_hash];
+    //int16_t& w_np_entry = nonPawnWhiteCorrectionHistory[b.move_color][w_nonpawn_hash];
+    //int16_t& b_np_entry = nonPawnBlackCorrectionHistory[b.move_color][b_nonpawn_hash];
+    
+    pawn_entry = static_cast<int16_t>(pawn_entry + bonus - pawn_entry*std::abs(bonus)/CORRECTION_HISTORY_LIMIT);                                  
+    //minor_entry = static_cast<int16_t>(minor_entry + bonus*piece_weight/128 - minor_entry*std::abs(bonus)/CORRECTION_HISTORY_LIMIT);                                  
+    //major_entry = static_cast<int16_t>(major_entry + bonus*piece_weight/128 - major_entry*std::abs(bonus)/CORRECTION_HISTORY_LIMIT);                                  
+    //w_np_entry = static_cast<int16_t>(w_np_entry + bonus*nonpawn_weight/128 - w_np_entry*std::abs(bonus)/CORRECTION_HISTORY_LIMIT);                                  
+    //b_np_entry = static_cast<int16_t>(b_np_entry + bonus*nonpawn_weight/128 - b_np_entry*std::abs(bonus)/CORRECTION_HISTORY_LIMIT);                                  
+}
+
+int Searcher::apply_correction_history(const Board& b, int static_eval) {
+    const int pawn_hash       = correction_pawn_hash(b);
+    //const int minor_hash      = correction_minor_hash(b);
+    //const int major_hash      = correction_major_hash(b);
+    //const int w_nonpawn_hash  = correction_nonpawn_hash(b, 0);
+    //const int b_nonpawn_hash  = correction_nonpawn_hash(b, 1);
+
+    const int pawn_cv   = pawnCorrectionHistory[b.move_color][pawn_hash];
+    //const int minor_cv  = pawnCorrectionHistory[b.move_color][minor_hash];
+    //const int major_cv  = pawnCorrectionHistory[b.move_color][major_hash];
+    //const int w_np_cv   = pawnCorrectionHistory[b.move_color][w_nonpawn_hash];
+    //const int b_np_cv   = pawnCorrectionHistory[b.move_color][b_nonpawn_hash];
+
+    return std::clamp(
+                static_eval + 
+                ( // stolen from stockfish (major is copied from minor)
+                    14120 * pawn_cv //+
+                    //9650  * minor_cv +
+                    //9650  * major_cv +
+                    //12401 * (w_np_cv + b_np_cv)
+                ) / 131072,
+            -31743,
+            31743);
 }
 
 // ----- nnue helpers -----

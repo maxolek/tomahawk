@@ -156,7 +156,7 @@ void UCI::handleCommand(const std::string& line) {
         //
     }
     // custom commands
-    else if (token == "nnue_eval") {
+    else if (token == "eval") {
         engine->nnueEvalTest();
     }
     else if (token == "nnue_test") {

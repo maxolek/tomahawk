@@ -26,9 +26,14 @@ void Engine::nnueEvalTest() {
         search_board.is_white_move, (search_board.colorBitboards[0] | search_board.colorBitboards[1]));
 #endif
 
+    int corrected_value = searcher->apply_correction_history(search_board, eval);
+
     std::cout << "=== NNUE Evaluation ===\n";
     std::cout << "NNUE Eval: " << eval << " centipawns\n";
     std::cout << "SIMD Eval: " << simd_eval << " centipawns\n";
+    std::cout << "Corrected: " << corrected_value << " centipawns\n";
+    std::cout << "score "      << simd_eval << "\n"; // current truth (may switch to corrected but corrected doesnt exist for null searches)
+
 }
 
 void Engine::nnueSIMDTest() {

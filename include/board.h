@@ -50,7 +50,7 @@ public:
     U64 zobrist_castling[4];         ///< Castling rights keys: KQkq
     U64 zobrist_castling_rights[16]; ///< XOR of zobrist_castling keys for each rights mask
     U64 zobrist_enpassant[8];        ///< En passant file keys: a-h
-    //U64 pawn_key;                   // for correction history
+    U64 pawn_key;//, minor_key, major_key, w_nonpawn_key, b_nonpawn_key;  // for correction history
 
     // -- polyglot book --
     //U64 polyglot_hash;                ///< Current Zobrist hash
@@ -117,6 +117,7 @@ public:
     void initZobristKeys();                    ///< Initialize Zobrist keys
     U64 computeZobristHash();                  ///< Compute current Zobrist hash
     U64 zobristCastlingHash(int castling_rights); ///< Hash from castling rights
+    void computeCorrectionKeys();               // zobrist hash of init correction keys
     void auditZobrist(const Board &other, const std::string &label = "") const;
     void debugZobristDifference(uint64_t old_hash, uint64_t new_hash);
    
