@@ -55,10 +55,13 @@ bool NNUE::load(const uint8_t* data, size_t size) {
         return false;
     }
 
-    constexpr uint8_t small_magic[] = {'T', 'H', 'S', '1'};
+    constexpr uint8_t small_magic[]     = {'T', 'H', 'S', '1'};
+    constexpr uint8_t small_magic_v2[]  = {'T', 'H', 'S', '2'};
     if (size < sizeof(small_magic)
-        || std::memcmp(data, small_magic, sizeof(small_magic)) != 0) {
-        std::cerr << "NNUE: small-net file must begin with THS1\n";
+        || (std::memcmp(data, small_magic, sizeof(small_magic)) != 0
+            && std::memcmp(data, small_magic_v2, sizeof(small_magic_v2)) != 0)
+    ) {
+        std::cerr << "NNUE: small-net file must begin with THS1 or THS2\n";
         return false;
     }
 
@@ -109,8 +112,8 @@ bool NNUE::load(const uint8_t* data, size_t size) {
         return false;
     }
 
-    constexpr uint8_t legacy_magic[] = {'T', 'H', 'L', '1'};
-    constexpr uint8_t qp_shift_magic[] = {'T', 'H', 'Q', '1'};
+    constexpr uint8_t legacy_magic[]    = {'T', 'H', 'L', '1'};
+    constexpr uint8_t qp_shift_magic[]  = {'T', 'H', 'Q', '1'};
     const bool has_qp_shift_header = size >= sizeof(qp_shift_magic)
         && std::memcmp(data, qp_shift_magic, sizeof(qp_shift_magic)) == 0;
     const bool has_legacy_header = size >= sizeof(legacy_magic)
