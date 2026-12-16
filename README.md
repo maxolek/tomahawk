@@ -14,9 +14,7 @@
 
 <br>
 
-Play against Tomahawk!
-
-Tomahawk itself is maintained separately
+[Play against Tomahawk!](https://lichess.org/@/tomahawkBOT)
 
 See `docs/` for more info.
 
@@ -89,8 +87,11 @@ Tomahawk/
 ├── include/
 │   └── Header files
 │
+├── nnue/
+│   └── NNUE headers, SIMD, weights
+│
 ├── bin/
-│   └── Runtime assets and resources (including nnue weights)
+│   └── Runtime assets and resources
 │
 ├── docs/
 │   └── Documentation
@@ -124,7 +125,7 @@ San Jacinto provides:
 
 - SPRT strength testing
 - Automated tournaments
-- SPSA/CMA-ES tuning
+- SPSA tuning
 - Engine telemetry processing
 - Search analysis
 - Performance dashboards
